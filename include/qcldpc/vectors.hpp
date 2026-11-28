@@ -41,7 +41,8 @@ struct VectorConfig {
 //     app_wr.mem        every APP write in issue order: {addr, bank[Nh-1], ..., bank[0]}
 //     c2v_wr.mem        new C2V records per group: {lane[Nh-1], ..., lane[0]},
 //                       record = {sp, idx, min2, min1}
-//     layer.mem         one line per processed layer: clean flag (early termination)
+//     layer.mem         one line per processed layer: its early-termination flag
+//     et_check.mem      one line per read-only check pass (flags+check)
 //     hard.mem          decoded info bytes (decoder hard decisions, same bit order)
 //     expect.svh        localparams: converged, layers, line counts, error counts
 // Returns a one-line-per-vector summary.

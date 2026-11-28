@@ -87,17 +87,23 @@ static void test_noiseless(const QcCode& q) {
   std::printf("noiseless decode terminates after 1 iteration: ");
   std::mt19937_64 rng(2);
   Encoder enc(q);
-  FixedConfig cfg;
-  cfg.nh = 8;
-  FixedDecoder dec(q, cfg);
   auto cw = enc.encode(rand_bits(q.info_bits, rng));
   auto tx = to_tx(q, cw);
   std::vector<int8_t> llr(q.n_tx());
   for (int i = 0; i < q.n_tx(); ++i) llr[i] = tx[i] ? -7 : 7;
   std::vector<uint8_t> hard;
-  auto r = dec.decode(llr.data(), hard);
-  CHECK(r.converged);
-  CHECK(r.layers == q.mb);
+  for (EtMode m : {EtMode::Sweep, EtMode::Flags, EtMode::FlagsCheck}) {
+    FixedConfig cfg;
+    cfg.nh = 8;
+    cfg.et_mode = m;
+    FixedDecoder dec(q, cfg);
+    auto r = dec.decode(llr.data(), hard);
+    CHECK(r.converged);
+    // One sweep; flags+check may stop earlier once few layers remain unverified.
+    if (m == EtMode::FlagsCheck) CHECK(r.layers <= q.mb);
+    else CHECK(r.layers == q.mb);
+    CHECK(hard == cw);
+  }
   CHECK(hard == cw);
   std::printf("ok\n");
 }
@@ -504,15 +510,59 @@ static void test_vectors(const QcCode& q, int nh) {
     CHECK(rec_ok);
     const auto lf = read_mem(vd + "/layer.mem");
     CHECK(long(lf.size()) == layers);
-    if (conv) {
-      bool tail = lf.size() >= size_t(q.mb);
-      for (size_t i = lf.size() - q.mb; tail && i < lf.size(); ++i) tail = field(lf[i], 0, 1) == 1;
-      CHECK(tail);  // early termination = MB clean layers in a row
+    CHECK(long(read_mem(vd + "/et_check.mem").size()) == expect_param(vd + "/expect.svh", "VEC_ET_CHECKS"));
+    if (conv) {  // exact early termination: the replayed hard decision is a codeword
+      std::vector<uint8_t> hd(q.n_full());
+      for (int p = 0; p < q.n_full(); ++p) hd[p] = app[p] < 0;
+      CHECK(q.is_codeword(hd));
     }
   }
   CHECK(converged >= 2);
   fs::remove_all(dir);
   std::printf("ok (%d/3 converged)\n", converged);
+}
+
+// Early-termination rules: every stop is exact (converged => codeword), and
+// flags+check stops no later than flags, flags no later than sweep, and the
+// oracle no later than any of them. All rules follow the same trajectory.
+static void test_early_termination(const QcCode& q, double p, int frames) {
+  std::printf("early termination (BSC p=%g): ", p);
+  std::mt19937_64 rng(31);
+  Encoder enc(q);
+  ChannelConfig cc;
+  Channel ch(cc, p, q.rate());
+  const EtMode modes[] = {EtMode::Sweep, EtMode::Flags, EtMode::FlagsCheck, EtMode::Syndrome};
+  long tot[4] = {0, 0, 0, 0};
+  int conv = 0;
+  for (int f = 0; f < frames; ++f) {
+    const auto cw = enc.encode(rand_bits(q.info_bits, rng));
+    const auto tx = to_tx(q, cw);
+    std::vector<uint8_t> rd(q.n_tx());
+    ch.transmit(tx.data(), q.n_tx(), rng, rd.data(), nullptr);
+    DecodeResult r[4];
+    for (int m = 0; m < 4; ++m) {
+      FixedConfig fc;
+      fc.nh = 16;
+      fc.max_iter = 12;
+      fc.et_mode = modes[m];
+      FixedDecoder dec(q, fc);
+      std::vector<uint8_t> hard;
+      r[m] = dec.decode_read(rd.data(), hard);
+      if (r[m].converged) CHECK(q.is_codeword(hard));
+      tot[m] += r[m].layers;
+    }
+    conv += r[0].converged;
+    if (r[0].converged) {
+      CHECK(r[1].converged && r[2].converged && r[3].converged);
+      CHECK(r[2].layers <= r[1].layers && r[1].layers <= r[0].layers && r[3].layers <= r[2].layers);
+    }
+    CHECK(r[0].check_layers == 0 && r[1].check_layers == 0);
+  }
+  CHECK(conv > frames / 2);
+  CHECK(tot[1] < tot[0]);  // flags actually saves layers
+  std::printf("ok (%d/%d converged; avg layers sweep %.1f, flags %.1f, flags+check %.1f, oracle %.1f)\n", conv,
+              frames, double(tot[0]) / frames, double(tot[1]) / frames, double(tot[2]) / frames,
+              double(tot[3]) / frames);
 }
 
 int main() {
@@ -526,6 +576,7 @@ int main() {
   test_corrects(s, 0.004, 30, true);
   test_corrects(s, 0.004, 30, false);
   test_llr_lut(s);
+  test_early_termination(s, 0.01, 40);
   test_soft_read(s, SOFT_EBN0, 30);
   test_schedule_invariance(s, 16, 0.01, 10);
   test_schedule_invariance(s, 64, 0.01, 5);

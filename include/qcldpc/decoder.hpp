@@ -23,7 +23,8 @@
 //    idx(min1), sign product, and one sign bit per edge.
 //  * Per group: phase 1 (read dc edges): Q = sat(APP - R_old), track min1/min2;
 //    phase 2 (write dc edges): APP = sat(Q + R_new).
-//  * Early termination (cheap, exact): a layer is "clean" if the parity of the
+//  * Early termination: see EtMode below (default FlagsCheck). Legacy rule:
+//    a layer is "clean" if the parity of the
 //    APP hard decisions read for each of its rows is even AND no APP sign flips
 //    when the layer writes back. mb consecutive clean layers  => the hard
 //    decision was constant over a whole sweep and satisfies every check.
@@ -41,6 +42,27 @@
 
 namespace qcldpc {
 
+// Early-termination rule (all exact: stop => hard decision is a codeword).
+//  * Sweep    : a layer is clean if every row's read-time hard-decision parity
+//               is even and no APP sign flips on write-back; stop after mb
+//               consecutive clean layers (one full confirming sweep).
+//  * Flags    : one verified flag per layer. After layer l: flags of the other
+//               layers sharing a block column in which l flipped any APP sign
+//               are cleared, then flag l = every row's parity of the APP signs
+//               l wrote is even. Stop when all mb flags are set.
+//  * FlagsCheck: Flags, plus read-only checks. If, after layer l, at most
+//               et_check_max layers are unverified and l flipped no APP sign,
+//               a check is armed. It runs after the NEXT layer (l+1, which an
+//               overlapped pipeline has already started) unless that layer
+//               finishes the decode: the decoder drains the pipeline and
+//               reads the still-unverified layers, computing each row's
+//               parity of the current hard decisions; passing layers become
+//               verified. A layer that fails is not checked again until it is
+//               processed or invalidated. Decoding resumes at layer l+2.
+//  * Syndrome : oracle (not for hardware): full syndrome kept up to date on
+//               every sign flip; stop at the first layer boundary where it is 0.
+enum class EtMode { Sweep, Flags, FlagsCheck, Syndrome };
+
 struct FixedConfig {
   int nh = 64;          // parallel CN lanes; must divide z (64: 400 Mbit/s target, see README)
   int ch_bits = 4;      // channel LLR width (signed, symmetric)
@@ -51,6 +73,8 @@ struct FixedConfig {
   int offset = 1;       // used when norm_num == 0: offset min-sum m' = max(m - offset, 0)
   int max_iter = 20;
   bool early_term = true;
+  EtMode et_mode = EtMode::FlagsCheck;
+  int et_check_max = 4;         // FlagsCheck trigger: max unverified layers
   int read_bits = 1;            // read-pattern width: 1 = hard read, 3 = 3-bit soft read (1..4)
   std::vector<int> llr_lut;     // LLR per read pattern, 2^read_bits entries; empty => default_llr_lut()
   Schedule schedule;            // edge / group order (schedule.hpp); empty => natural order
@@ -68,6 +92,11 @@ void check_llr_lut(int read_bits, int ch_bits, const std::vector<int>& lut);
 struct DecodeResult {
   bool converged = false;  // early-termination criterion met
   int layers = 0;          // layers processed (iterations = layers / mb)
+  int check_layers = 0;    // FlagsCheck: read-only layer checks
+  int checks = 0;          // FlagsCheck: check passes (each costs one pipeline drain)
+  // Read-port cycles: processed + checked layers (dc * G each) plus a drain of
+  // (max_row_degree + latency) per check pass. Assumes a stall-free schedule.
+  long cycles(const QcCode& code, int nh, int latency = 8) const;
 };
 
 // Optional hook that sees the decoder's memory traffic in RTL issue order
@@ -82,6 +111,9 @@ class DecodeObserver {
   virtual void c2v_write(int /*layer*/, int /*slot*/, int /*group*/, const uint8_t* /*m1*/, const uint8_t* /*m2*/,
                          const uint16_t* /*idx*/, const uint8_t* /*sp*/) {}
   virtual void layer_done(int /*layer*/, bool /*clean*/) {}
+  // FlagsCheck: a read-only check pass after `after_layers` processed layers.
+  virtual void et_check(int /*after_layers*/, const std::vector<int>& /*checked*/,
+                        const std::vector<char>& /*passed*/) {}
 };
 
 class FixedDecoder {
@@ -100,6 +132,9 @@ class FixedDecoder {
 
  private:
   bool process_layer(int l);
+  void et_init();
+  bool et_after_layer(int l, bool clean, DecodeResult& res);  // true => converged
+  bool layer_satisfied(int l) const;         // read-only parity check of layer l
   int sat_app(int v) const { return v > app_max_ ? app_max_ : (v < -app_max_ ? -app_max_ : v); }
   int adjust(int m) const;
 
@@ -119,6 +154,23 @@ class FixedDecoder {
   std::vector<int> lm1_, lm2_, lidx_;        // lane running state
   std::vector<uint8_t> lsp_, lpar_;
   DecodeObserver* obs_ = nullptr;
+  // early-termination state
+  std::vector<std::vector<std::pair<int, int>>> col_edges_;  // per block column: (layer, shift)
+  bool layer_wok_ = true;                    // Flags: all rows' write-time parity even
+  std::vector<char> col_flip_;               // Flags: block column had a sign flip in this layer
+  std::vector<int> flip_cols_;
+  std::vector<char> ok_;                     // Flags: per-layer verified
+  std::vector<char> failed_;                 // FlagsCheck: checked and failed since last change
+  std::vector<long> layer_cycles_;           // per layer dc * G
+  int n_ok_ = 0;
+  std::vector<int> flip_bits_;               // Syndrome: codeword bits flipped in this layer
+  std::vector<uint8_t> syn_;                 // Syndrome: per row
+  long unsat_ = 0;
+  int clean_run_ = 0;                        // Sweep
+  bool check_armed_ = false;                 // FlagsCheck
+  std::vector<int> chk_layers_;
+  std::vector<char> chk_pass_;
+  std::vector<uint8_t> wpar_;                // per-lane write-time parity
   std::vector<int16_t> ob_app_;              // observer buffers
   std::vector<uint8_t> ob_m1_, ob_m2_, ob_sp_;
   std::vector<uint16_t> ob_idx_;

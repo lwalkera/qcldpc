@@ -52,6 +52,9 @@ fixed-point decoder options
   --offset N           use offset min-sum with offset N instead of --norm
   --iters N            max iterations                           [20]
   --no-et              disable early termination
+  --et RULE            early termination: sweep | flags | flags+check |
+                       syndrome (oracle, not for hardware) [flags+check]
+  --et-check-max K     flags+check: check when <= K layers unverified [4]
   --read-bits N        read-pattern bits: 1 = hard, 3 = soft     [1 bsc / 3 awgn]
   --llr-lut a,b,...    LLR per read pattern (2^read-bits values, pattern 0 =
                        strongest '0'); sim default: channel-matched LUT per
@@ -156,6 +159,13 @@ FixedConfig get_fixed(const Args& a) {
   }
   c.max_iter = int(a.num("iters", 20));
   c.early_term = !a.has("no-et");
+  const std::string et = a.str("et", "flags+check");
+  if (et == "sweep") c.et_mode = EtMode::Sweep;
+  else if (et == "flags") c.et_mode = EtMode::Flags;
+  else if (et == "flags+check") c.et_mode = EtMode::FlagsCheck;
+  else if (et == "syndrome") c.et_mode = EtMode::Syndrome;
+  else throw std::runtime_error("--et expects sweep, flags, flags+check or syndrome");
+  c.et_check_max = int(a.num("et-check-max", 4));
   const bool awgn = a.str("channel", "bsc") == "awgn";
   c.read_bits = int(a.num("read-bits", a.num("soft-bits", awgn ? 3 : 1)));
   if (a.has("llr-lut")) c.llr_lut = parse_llr_lut(a.str("llr-lut", ""));
@@ -339,14 +349,18 @@ int cmd_sim(const Args& a) {
       std::cout << "channel-matched per point\n";
     }
   }
-  std::printf("%-10s %8s %6s %10s %10s %8s %6s %6s  %s\n", "point", "frames", "fe", "FER", "BER(info)", "avg_it",
-              "undet", "fail", "channel");
+  // cost_it: read-port cycles per frame (layers, ET check passes and their
+  // drains) in units of one ideal iteration; equals avg_it except for flags+check.
+  const int pipe_lat = int(a.num("latency", 8));
+  const double iter_cycles = double(q.edges() / q.z) * (q.z / fcfg.nh);
+  std::printf("%-10s %8s %6s %10s %10s %8s %8s %6s %6s  %s\n", "point", "frames", "fe", "FER", "BER(info)", "avg_it",
+              "cost_it", "undet", "fail", "channel");
 
   for (double pt : points) {
     Channel ch(cc, pt, q.rate());
     FixedConfig pcfg = fcfg;
     if (!use_float && !fixed_lut) pcfg.llr_lut = ch.matched_lut();
-    std::atomic<long> next{0}, frames{0}, fe{0}, bit_err{0}, undet{0}, nfail{0}, layers{0};
+    std::atomic<long> next{0}, frames{0}, fe{0}, bit_err{0}, undet{0}, nfail{0}, layers{0}, cycles{0};
     std::atomic<bool> stop{false};
     auto worker = [&]() {
       Encoder enc(q);
@@ -381,6 +395,7 @@ int cmd_sim(const Args& a) {
           if (r.converged) ++undet;
         }
         layers += r.layers;
+        cycles += r.cycles(q, fcfg.nh, pipe_lat);
         ++frames;
         if (fe >= max_errors) stop = true;
       }
@@ -389,8 +404,9 @@ int cmd_sim(const Args& a) {
     for (int i = 0; i < nthreads; ++i) th.emplace_back(worker);
     for (auto& t : th) t.join();
     const double nf = double(frames);
-    std::printf("%-10g %8ld %6ld %10.3e %10.3e %8.2f %6ld %6ld  %s\n", pt, long(frames), long(fe), fe / nf,
-                bit_err / (nf * q.info_bits), layers / (nf * q.mb), long(undet), long(nfail), ch.describe().c_str());
+    std::printf("%-10g %8ld %6ld %10.3e %10.3e %8.2f %8.2f %6ld %6ld  %s\n", pt, long(frames), long(fe), fe / nf,
+                bit_err / (nf * q.info_bits), layers / (nf * q.mb), cycles / (nf * iter_cycles), long(undet),
+                long(nfail), ch.describe().c_str());
     std::fflush(stdout);
   }
   if (!use_float) std::cout << "\n" << hw_report(q, fcfg, a.real("fclk", 250), a.real("avg-iter", 3.0));

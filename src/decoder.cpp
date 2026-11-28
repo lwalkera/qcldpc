@@ -83,6 +83,13 @@ FixedDecoder::FixedDecoder(const QcCode& code, const FixedConfig& cfg) : code_(c
   for (int l = 0; l < code.mb; ++l)
     for (int e : sch.order[l]) lay_[l].push_back(code.layers[l][e]);
   gstart_ = sch.group_start;
+  col_edges_.assign(code.nb, {});
+  for (int l = 0; l < code.mb; ++l)
+    for (const Edge& e : code.layers[l]) col_edges_[e.col].push_back({l, e.shift});
+  col_flip_.assign(code.nb, 0);
+  ok_.assign(code.mb, 0);
+  failed_.assign(code.mb, 0);
+  wpar_.assign(cfg.nh, 0);
   ob_app_.assign(cfg.nh, 0);
   ob_m1_.assign(cfg.nh, 0);
   ob_m2_.assign(cfg.nh, 0);
@@ -132,18 +139,17 @@ DecodeResult FixedDecoder::decode(const int8_t* llr, std::vector<uint8_t>& hard)
   std::fill(sign_.begin(), sign_.end(), 0);
 
   DecodeResult res;
-  int clean_run = 0;
+  et_init();
   for (int it = 0; it < cfg_.max_iter && !res.converged; ++it) {
     for (int l = 0; l < q.mb; ++l) {
       const bool clean = process_layer(l);
-      if (obs_) obs_->layer_done(l, clean);
+      const bool done = et_after_layer(l, clean, res);
+      // Observer sees the per-layer ET flag of the active rule.
+      if (obs_) obs_->layer_done(l, cfg_.et_mode == EtMode::Sweep || cfg_.et_mode == EtMode::Syndrome ? clean : layer_wok_);
       ++res.layers;
-      if (cfg_.early_term) {
-        clean_run = clean ? clean_run + 1 : 0;
-        if (clean_run >= q.mb) {
-          res.converged = true;
-          break;
-        }
+      if (cfg_.early_term && done) {
+        res.converged = true;
+        break;
       }
     }
   }
@@ -154,6 +160,109 @@ DecodeResult FixedDecoder::decode(const int8_t* llr, std::vector<uint8_t>& hard)
   return res;
 }
 
+void FixedDecoder::et_init() {
+  clean_run_ = 0;
+  std::fill(ok_.begin(), ok_.end(), 0);
+  std::fill(failed_.begin(), failed_.end(), 0);
+  n_ok_ = 0;
+  check_armed_ = false;
+  if (cfg_.et_mode != EtMode::Syndrome) return;
+  // Oracle: syndrome of the channel hard decisions.
+  const QcCode& q = code_;
+  const int z = q.z;
+  syn_.assign(size_t(q.mb) * z, 0);
+  for (int l = 0; l < q.mb; ++l)
+    for (const Edge& e : q.layers[l])
+      for (int i = 0; i < z; ++i) {
+        const int j = (i + e.shift) % z;
+        syn_[size_t(l) * z + i] ^= uint8_t(app_[size_t(j / G_) * wpb_ + size_t(e.col) * G_ + (j % G_)] < 0);
+      }
+  unsat_ = 0;
+  for (uint8_t s : syn_) unsat_ += s;
+}
+
+bool FixedDecoder::layer_satisfied(int l) const {
+  const QcCode& q = code_;
+  const int z = q.z;
+  for (int i = 0; i < z; ++i) {
+    uint8_t par = 0;
+    for (const Edge& e : q.layers[l]) {
+      const int j = (i + e.shift) % z;
+      par ^= uint8_t(app_[size_t(j / G_) * wpb_ + size_t(e.col) * G_ + (j % G_)] < 0);
+    }
+    if (par) return false;
+  }
+  return true;
+}
+
+long DecodeResult::cycles(const QcCode& q, int nh, int latency) const {
+  const int G = q.z / nh;
+  const long per_layer = q.edges() / q.z * G / q.mb;  // average dc * G (exact enough for costing)
+  return long(layers + check_layers) * per_layer + long(checks) * (q.max_row_degree() + latency);
+}
+
+bool FixedDecoder::et_after_layer(int l, bool clean, DecodeResult& res) {
+  const QcCode& q = code_;
+  switch (cfg_.et_mode) {
+    case EtMode::Sweep:
+      clean_run_ = clean ? clean_run_ + 1 : 0;
+      return clean_run_ >= q.mb;
+    case EtMode::Flags:
+    case EtMode::FlagsCheck: {
+      const bool quiet = flip_cols_.empty();
+      for (int c : flip_cols_) {
+        for (const auto& le : col_edges_[c])
+          if (le.first != l) {
+            if (ok_[le.first]) ok_[le.first] = 0, --n_ok_;
+            failed_[le.first] = 0;
+          }
+        col_flip_[c] = 0;
+      }
+      flip_cols_.clear();
+      if (layer_wok_ != bool(ok_[l])) n_ok_ += layer_wok_ ? 1 : -1;
+      ok_[l] = layer_wok_;
+      failed_[l] = 0;
+      if (n_ok_ == q.mb) return true;
+      if (cfg_.et_mode != EtMode::FlagsCheck) return false;
+      if (check_armed_) {  // armed after the previous layer: check now, before layer l+1
+        check_armed_ = false;
+        chk_layers_.clear();
+        chk_pass_.clear();
+        for (int x = 0; x < q.mb; ++x)
+          if (!ok_[x] && !failed_[x]) {
+            const bool pass = layer_satisfied(x);
+            chk_layers_.push_back(x);
+            chk_pass_.push_back(pass);
+            if (pass) ok_[x] = 1, ++n_ok_;
+            else failed_[x] = 1;
+          }
+        if (!chk_layers_.empty()) {
+          ++res.checks;
+          res.check_layers += int(chk_layers_.size());
+          if (obs_) obs_->et_check(res.layers + 1, chk_layers_, chk_pass_);
+        }
+        if (n_ok_ == q.mb) return true;
+      }
+      if (quiet && q.mb - n_ok_ <= cfg_.et_check_max) check_armed_ = true;
+      return false;
+    }
+    case EtMode::Syndrome: {
+      const int z = q.z;
+      for (int p : flip_bits_) {
+        const int c = p / z, j = p % z;
+        for (const auto& le : col_edges_[c]) {
+          uint8_t& s = syn_[size_t(le.first) * z + (j - le.second + z) % z];
+          s ^= 1;
+          unsat_ += s ? 1 : -1;
+        }
+      }
+      flip_bits_.clear();
+      return unsat_ == 0;
+    }
+  }
+  return false;
+}
+
 bool FixedDecoder::process_layer(int l) {
   const QcCode& q = code_;
   const int z = q.z, nh = cfg_.nh, G = G_;
@@ -161,6 +270,8 @@ bool FixedDecoder::process_layer(int l) {
   const int dc = int(E.size());
   const long eoff = edge_off_[l];
   bool clean = true;
+  layer_wok_ = true;
+  const bool track_flips = cfg_.et_mode != EtMode::Sweep;
 
   for (int k = 0; k < G; ++k) {
     const int g = (gstart_[l] + k) % G;
@@ -214,6 +325,7 @@ bool FixedDecoder::process_layer(int l) {
     }
     if (obs_) obs_->c2v_write(l, k, g, ob_m1_.data(), ob_m2_.data(), ob_idx_.data(), ob_sp_.data());
     // ---- phase 2: APP = Q + R_new, write back ----
+    std::fill(wpar_.begin(), wpar_.end(), 0);
     for (int e = 0; e < dc; ++e) {
       const int u = (g + E[e].shift) % z;
       const int rot = u / G;
@@ -224,14 +336,25 @@ bool FixedDecoder::process_layer(int l) {
         int R = (idx_[row] == e) ? m2_[row] : m1_[row];
         if (sp_[row] ^ sg[size_t(t) * G]) R = -R;
         const int A = sat_app(q_[size_t(e) * nh + t] + R);
-        if (uint8_t(A < 0) != hd_[size_t(e) * nh + t]) clean = false;
+        const bool flip = uint8_t(A < 0) != hd_[size_t(e) * nh + t];
         int bank = rot + t;
         if (bank >= nh) bank -= nh;
+        if (flip) {
+          clean = false;
+          if (track_flips) {
+            const int c = E[e].col;
+            if (!col_flip_[c]) col_flip_[c] = 1, flip_cols_.push_back(c);
+            if (cfg_.et_mode == EtMode::Syndrome) flip_bits_.push_back(c * z + bank * G + int(u % G));
+          }
+        }
+        wpar_[t] ^= uint8_t(A < 0);
         app_[size_t(bank) * wpb_ + addr] = int16_t(A);
         if (obs_) ob_app_[bank] = int16_t(A);
       }
       if (obs_) obs_->app_write(l, k, e, int(addr), ob_app_.data());
     }
+    for (int t = 0; t < nh; ++t)
+      if (wpar_[t]) layer_wok_ = false;
   }
   return clean;
 }

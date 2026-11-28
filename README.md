@@ -83,11 +83,15 @@ decoder:
   plus one sign bit per edge.
 * **Min-sum variant:** normalised 3/4 (`m - (m>>2)`), with stored values taken
   after normalisation. Offset-1 lost about 0.0005 RBER on hard reads.
-* **Early termination:** a layer is "clean" if every row's parity of the APP
-  hard decisions it reads is even and no APP sign flips on write-back. mb
-  consecutive clean layers means the hard decision was constant for a full
-  sweep and satisfies every check, so the stop is exact. This costs one XOR
-  tree per lane plus a counter, and needs no separate syndrome pass.
+* **Early termination (`flags+check`, exact):** one *verified* flag per layer,
+  so 57 bits. A layer is verified when the parity of the APP signs it writes is
+  even for every row. A sign flip in block column c clears the flags of the
+  other layers containing c. All flags set means the hard decision satisfies
+  every check. When at most 4 layers are unverified and a layer flipped
+  nothing, a read-only parity check of those layers runs after the next layer
+  (see *Early termination* below). Cost: one write-parity XOR per lane, the 57
+  flags, a column-to-layers ROM and a little read-sequencer control. There is
+  no syndrome memory.
 
 What Hasani et al. (EURASIP JWCN 2021) were after (fewer CN units, single-weight
 columns per processing step, no full-matrix wiring) comes from this
@@ -104,7 +108,9 @@ min1 index, so to match internal state the RTL uses the same schedule as the
 model (`sched_nh<N>.mem` and `group_start_nh<N>.mem`; `--sched opt` in `sim`).
 Every APP read must see the latest write in layer order. The schedule
 guarantees this without hazard logic for pipeline latency up to
-`MAX_HAZARD_FREE_LATENCY`.
+`MAX_HAZARD_FREE_LATENCY`. Early termination follows `flags+check` exactly:
+flag updates after each layer, check passes armed and run as described in
+*Early termination*. It sets the number of layers processed.
 
 **Encoder:** the parity part is dual-diagonal (IRA, as in 802.11n/5G-NR). The
 encoder is the info-part syndrome per block row (the same banked memory plus
@@ -138,20 +144,56 @@ The table gives the largest **average** iterations per page that still sustain
 | 200 MHz | 3.8 / 3.3 | **7.5 / 5.8** | 15.0 / 9.4 |
 | 250 MHz | 4.7 / 4.1 | 9.4 / 7.2 | 18.8 / 11.8 |
 
-Measured average iterations, hard read, max 20 (these include the roughly one
-extra sweep that early termination needs to confirm convergence):
+Measured average cost per page in iterations, hard read, max 20,
+`flags+check` early termination. This includes its read-only check passes and
+pipeline drains (`cost_it` in `sim`):
 
-| raw BER | 0.0005 | 0.001 | 0.002 | 0.003 | 0.004 | 0.005 | 0.006 | 0.007 |
-|---|---|---|---|---|---|---|---|---|
-| avg it | 2.4 | 2.7 | 3.2 | 3.7 | 4.4 | 5.1 | 6.5 | 8.7 |
+| raw BER | 0.0005 | 0.001 | 0.002 | 0.003 | 0.004 | 0.005 | 0.006 | 0.0065 | 0.007 |
+|---|---|---|---|---|---|---|---|---|---|
+| cost (it) | 1.74 | 1.95 | 2.47 | 2.96 | 3.54 | 4.34 | 5.63 | 6.49 | 7.88 |
 
 **Default is Nh = 64.** At 200 MHz with the optimised schedule (full overlap),
-it sustains 400 Mbit/s up to about RBER 0.0065. Without overlap, it does so up
-to about 0.0055.
+it sustains 400 Mbit/s up to about RBER 0.0069. Without overlap, it does so up
+to about 0.006. With the earlier full-sweep early termination, those limits
+were 0.0065 and 0.0055.
 Storage is about the same as at Nh = 32: 64 APP banks of 2296 × 8 b, one BRAM36
 each. The cost is lanes and two 64 × 8 b, 6-stage rotators. Pages that hit
 max iterations, or need a soft re-read, need an input queue to absorb them,
 because a 20-iteration page takes about 2.7× the per-page budget.
+
+## Early termination
+
+All rules are exact: a stop means the hard decision is a codeword. They follow
+the same decoding trajectory and differ only in when they notice convergence.
+`--et` selects the rule. Average cost per page in iterations (200 frames per
+point, hard read; `flags+check` includes its check passes and drains):
+
+| raw BER | 0.0005 | 0.002 | 0.004 | 0.006 | 0.007 |
+|---|---|---|---|---|---|
+| `sweep`: 57 consecutive clean layers (previous default) | 2.38 | 3.23 | 4.34 | 6.47 | 8.74 |
+| `flags`: per-layer verified flags | 1.87 | 2.66 | 3.76 | 5.87 | 8.10 |
+| **`flags+check`, K = 4 (default)** | **1.74** | **2.47** | **3.54** | **5.63** | **7.88** |
+| `syndrome`: oracle, full syndrome tracked on every flip | 1.38 | 2.23 | 3.34 | 5.47 | 7.74 |
+
+`sweep` always spends exactly one iteration more than the oracle, confirming
+convergence. `flags` recovers about half of that. Only the layers whose
+columns changed lose their verification, so most of the wait is for those few
+layers to come round again. `flags+check` checks them directly. A check is
+armed after a layer that flipped no APP sign, once at most K layers are
+unverified. It runs after the next layer, which an overlapped pipeline has
+already started. The decoder drains the pipeline (about dc + L cycles) and
+reads only the unverified layers, computing row parity of the current hard
+decisions. Then it resumes at the layer after that. A layer that fails its
+check isn't checked again until it is processed or invalidated. K = 4 gave the
+lowest cost; larger K spends more on failing checks than it saves. What
+remains, 0.1–0.35 iterations above the oracle, would need a full syndrome
+memory (14.6 k bits with 4 update ports), and a bit-flipping first pass
+couldn't beat the oracle's 1.4 iterations at low RBER. Neither is worth the
+logic.
+
+For the RTL this is part of the bit-exact behaviour: it sets how many layers
+are processed. Vectors record each layer's verified flag (`layer.mem`) and
+every check pass (`et_check.mem`).
 
 ## Pipeline schedule
 
@@ -249,10 +291,7 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
 ## Next steps
 
 1. Error-floor work: trapping-set-aware construction, longer runs or
-   importance sampling, a bit-flipping first pass for low-RBER pages.
-2. Cheaper early termination, or a bit-flipping first pass. Confirming
-   convergence costs about one iteration per page, most of the 2.4 iterations
-   at low RBER.
-3. RTL: encoder, then decoder datapath (lane CNU, rotator, RAM banks, control
+   importance sampling, and checking the 4/8/6-bit widths.
+2. RTL: encoder, then decoder datapath (lane CNU, rotator, RAM banks, control
    from `sched_nh64.mem` and `group_start_nh64.mem`), checked against
    `qcldpc vectors`.

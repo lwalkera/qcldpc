@@ -66,9 +66,10 @@ struct Widths {
 
 class Recorder : public DecodeObserver {
  public:
-  Recorder(const std::string& dir, const FixedConfig& c, const Widths& w, int trace_layers)
-      : nh_(c.nh), w_(w), limit_(trace_layers), app_(dir + "/app_wr.mem"), c2v_(dir + "/c2v_wr.mem"),
-        lay_(dir + "/layer.mem"), aw_(w.app_word), cw_(w.c2v_word) {}
+  Recorder(const std::string& dir, int mb, const FixedConfig& c, const Widths& w, int trace_layers)
+      : nh_(c.nh), mb_(mb), w_(w), limit_(trace_layers), app_(dir + "/app_wr.mem"), c2v_(dir + "/c2v_wr.mem"),
+        lay_(dir + "/layer.mem"), et_(dir + "/et_check.mem"), aw_(w.app_word), cw_(w.c2v_word),
+        ew_(16 + 2 * mb) {}
   void app_write(int, int, int, int addr, const int16_t* bank) override {
     if (!on()) return;
     aw_.clear();
@@ -95,15 +96,26 @@ class Recorder : public DecodeObserver {
     lay_ << (clean ? "1\n" : "0\n");
     ++layers;
   }
-  long app_lines = 0, c2v_lines = 0, layers = 0;
+  void et_check(int after_layers, const std::vector<int>& checked, const std::vector<char>& passed) override {
+    // Not limited by trace_iters: check passes decide when decoding stops.
+    std::vector<char> cm(mb_, 0), pm(mb_, 0);
+    for (size_t i = 0; i < checked.size(); ++i) cm[checked[i]] = 1, pm[checked[i]] = passed[i];
+    ew_.clear();
+    ew_.push(after_layers, 16);
+    for (int l = 0; l < mb_; ++l) ew_.push(cm[l], 1);
+    for (int l = 0; l < mb_; ++l) ew_.push(pm[l], 1);
+    ew_.write(et_);
+    ++et_lines;
+  }
+  long app_lines = 0, c2v_lines = 0, layers = 0, et_lines = 0;
 
  private:
   bool on() const { return limit_ <= 0 || layers < limit_; }
-  int nh_;
+  int nh_, mb_;
   Widths w_;
   long limit_;
-  std::ofstream app_, c2v_, lay_;
-  Word aw_, cw_;
+  std::ofstream app_, c2v_, lay_, et_;
+  Word aw_, cw_, ew_;
 };
 
 const char* kFormat = R"(qcldpc test vectors
@@ -139,12 +151,21 @@ vecNNN/c2v_wr.mem   one line per group (iteration, layer, group slot): the new
                     { min1 (W_MAG), min2 (W_MAG), idx (W_IDX), sign_prod (1) }
                     listed LSB-first. Lane t of group g in layer l is row
                     l*Z + g + t*G. idx is the schedule position of min1.
-vecNNN/layer.mem    one line per processed layer: 1 if the layer was clean
-                    (early termination counts MB consecutive clean layers).
+vecNNN/layer.mem    one line per processed layer: the layer's early-termination
+                    flag. ET_MODE flags / flags+check: 1 if the parity of the
+                    APP signs the layer wrote is even for every row (the layer
+                    becomes verified). ET_MODE sweep: 1 if the layer was clean.
+vecNNN/et_check.mem one line per read-only check pass (flags+check), W_ET_WORD
+                    bits = { after_layers (16), checked[0..MB-1],
+                    passed[0..MB-1] } LSB-first: the pass runs after
+                    after_layers processed layers; bit l of checked / passed
+                    marks layer l checked / satisfied. Always complete (not
+                    limited by --trace-iters).
 vecNNN/hard.mem     decoded info bytes (APP sign at the end), same bit order
                     as info.mem.
 vecNNN/expect.svh   VEC_* localparams: CONVERGED, LAYERS processed,
-                    TRACE_LAYERS dumped, APP_WRITES / C2V_WRITES lines,
+                    TRACE_LAYERS dumped, APP_WRITES / C2V_WRITES /
+                    ET_CHECKS lines,
                     RAW_ERRORS in the hard-read bits, INFO_BIT_ERRORS after
                     decoding.
 
@@ -212,6 +233,10 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
       << "  localparam int W_C2V_WORD  = " << w.c2v_word << ";\n"
       << "  localparam int MAX_ITER    = " << dc.max_iter << ";\n"
       << "  localparam bit EARLY_TERM  = 1'b" << (dc.early_term ? 1 : 0) << ";\n"
+      << "  // 0 sweep, 1 flags, 2 flags+check (decoder.hpp EtMode)\n"
+      << "  localparam int ET_MODE     = " << int(dc.et_mode) << ";\n"
+      << "  localparam int ET_CHECK_MAX = " << dc.et_check_max << ";\n"
+      << "  localparam int W_ET_WORD   = " << 16 + 2 * q.mb << ";\n"
       << "endpackage\n";
   }
 
@@ -261,13 +286,13 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
 
       DecodeResult r;
       std::vector<uint8_t> hard;
-      long app_lines, c2v_lines, tlayers;
+      long app_lines, c2v_lines, tlayers, et_lines;
       {
-        Recorder rec(vd, dc, w, vc.trace_iters > 0 ? vc.trace_iters * q.mb : 0);
+        Recorder rec(vd, q.mb, dc, w, vc.trace_iters > 0 ? vc.trace_iters * q.mb : 0);
         dec.set_observer(&rec);
         r = dec.decode_read(rd.data(), hard);
         dec.set_observer(nullptr);
-        app_lines = rec.app_lines, c2v_lines = rec.c2v_lines, tlayers = rec.layers;
+        app_lines = rec.app_lines, c2v_lines = rec.c2v_lines, tlayers = rec.layers, et_lines = rec.et_lines;
       }
       write_bytes(vd + "/hard.mem", hard.data(), q.info_bits);
       long be = 0;
@@ -285,6 +310,7 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
           << "localparam int VEC_TRACE_LAYERS    = " << tlayers << ";\n"
           << "localparam int VEC_APP_WRITES      = " << app_lines << ";\n"
           << "localparam int VEC_C2V_WRITES      = " << c2v_lines << ";\n"
+          << "localparam int VEC_ET_CHECKS       = " << et_lines << ";\n"
           << "localparam int VEC_RAW_ERRORS      = " << raw << ";\n"
           << "localparam int VEC_INFO_BIT_ERRORS = " << be << ";\n";
       }
