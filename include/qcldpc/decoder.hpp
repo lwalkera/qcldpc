@@ -1,0 +1,107 @@
+// Layered min-sum decoders.
+//
+// FixedDecoder is the bit-accurate reference for the RTL. It models the
+// partially-parallel architecture literally:
+//
+//  * Nh check-node lanes (CNUs), each processing one edge per clock
+//    (edge-serial / "block-serial" min-sum). Nh must divide z; G = z / Nh.
+//  * APP memory: Nh banks, each nb*G words of app_bits. Bit j of block column c
+//    lives in bank j / G at address c*G + (j % G)  (layout of Zhang et al.).
+//  * A layer (block row) is processed as G row-groups. Group g covers rows
+//    i = g + t*G for lane t = 0..Nh-1. For a circulant (c, s):
+//        u = (g + s) mod z,  q = u / G,  a = u mod G
+//        lane t reads bank (q + t) mod Nh at address c*G + a
+//    i.e. all lanes read the SAME address, followed by an Nh-wide rotate by q.
+//    Rows of one group never share a column, so groups are conflict-free and the
+//    result is independent of Nh (the test-suite checks this).
+//  * Per row the C2V state is stored compressed: post-offset min1, min2,
+//    idx(min1), sign product, and one sign bit per edge.
+//  * Per group: phase 1 (read dc edges): Q = sat(APP - R_old), track min1/min2;
+//    phase 2 (write dc edges): APP = sat(Q + R_new).
+//  * Early termination (cheap, exact): a layer is "clean" if the parity of the
+//    APP hard decisions read for each of its rows is even AND no APP sign flips
+//    when the layer writes back. mb consecutive clean layers  => the hard
+//    decision was constant over a whole sweep and satisfies every check.
+//
+// FloatDecoder is the same schedule in double precision, used to measure the
+// quantisation loss of the fixed-point configuration.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "qcldpc/code.hpp"
+
+namespace qcldpc {
+
+struct FixedConfig {
+  int nh = 32;          // parallel CN lanes; must divide z
+  int ch_bits = 4;      // channel LLR width (signed, symmetric)
+  int app_bits = 8;     // APP / Q width
+  int c2v_bits = 6;     // C2V width incl. sign (magnitude <= 2^(c2v_bits-1)-1)
+  int norm_num = 3;     // if > 0: normalised min-sum m' = (m * norm_num) >> norm_shift
+  int norm_shift = 2;   //   default 3/4  (m - (m >> 2) in hardware)
+  int offset = 1;       // used when norm_num == 0: offset min-sum m' = max(m - offset, 0)
+  int max_iter = 20;
+  bool early_term = true;
+};
+
+struct DecodeResult {
+  bool converged = false;  // early-termination criterion met
+  int layers = 0;          // layers processed (iterations = layers / mb)
+};
+
+class FixedDecoder {
+ public:
+  FixedDecoder(const QcCode& code, const FixedConfig& cfg);
+  // llr: n_tx() channel LLRs already quantised to ch_bits.
+  // hard: resized to n_full() hard decisions.
+  DecodeResult decode(const int8_t* llr, std::vector<uint8_t>& hard);
+  const FixedConfig& config() const { return cfg_; }
+
+ private:
+  bool process_layer(int l);
+  int sat_app(int v) const { return v > app_max_ ? app_max_ : (v < -app_max_ ? -app_max_ : v); }
+  int adjust(int m) const;
+
+  const QcCode& code_;
+  FixedConfig cfg_;
+  int G_, wpb_, app_max_, mag_max_, ch_max_;
+  std::vector<int16_t> app_;                 // [bank][c*G + a]
+  std::vector<uint8_t> m1_, m2_, sp_;        // per row
+  std::vector<uint16_t> idx_;                // per row
+  std::vector<uint8_t> sign_;                // per edge: [(edge_off[l]+e)*z + i]
+  std::vector<long> edge_off_;
+  std::vector<int16_t> q_;                   // Q FIFO [e][lane]
+  std::vector<uint8_t> hd_;                  // APP sign at read [e][lane]
+  std::vector<int> lm1_, lm2_, lidx_;        // lane running state
+  std::vector<uint8_t> lsp_, lpar_;
+};
+
+struct FloatConfig {
+  double alpha = 0.8;   // normalised min-sum factor (used when beta == 0)
+  double beta = 0.0;    // offset min-sum offset (used when > 0)
+  int max_iter = 20;
+  bool early_term = true;
+};
+
+class FloatDecoder {
+ public:
+  FloatDecoder(const QcCode& code, const FloatConfig& cfg);
+  DecodeResult decode(const double* llr, std::vector<uint8_t>& hard);
+
+ private:
+  const QcCode& code_;
+  FloatConfig cfg_;
+  std::vector<double> app_, m1_, m2_, q_;
+  std::vector<uint16_t> idx_;
+  std::vector<uint8_t> sp_, sign_;
+  std::vector<long> edge_off_;
+};
+
+// Rough architecture cost / throughput estimate for a FixedConfig.
+std::string hw_report(const QcCode& code, const FixedConfig& cfg, double fclk_mhz, double avg_iter,
+                      int pipe_latency = 8);
+
+}  // namespace qcldpc

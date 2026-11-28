@@ -1,0 +1,278 @@
+// qcldpc - QC-LDPC code construction, encoding and bit-accurate decoder model.
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <thread>
+
+#include "qcldpc/channel.hpp"
+#include "qcldpc/code.hpp"
+#include "qcldpc/decoder.hpp"
+#include "qcldpc/encoder.hpp"
+
+using namespace qcldpc;
+
+namespace {
+
+const char* kUsage = R"(usage: qcldpc <command> [options]
+
+commands
+  build   construct a code       (--out FILE [--export DIR])
+  info    print code + cycle statistics + hardware estimate
+  sim     Monte-Carlo FER/BER simulation
+
+code options (used when --code is not given)
+  --code FILE          load a code saved by 'build'
+  --info-bytes N       information bytes                       [16512 = 16384 + 128]
+  --cw-bytes N         codeword (transmitted) size budget       [18560]
+  --parity-bytes N     parity size budget (overrides --cw-bytes)
+  --rate R             target code rate (overrides the above)
+  --z N                circulant size                           [256]
+  --dv N               info column weight                       [4]
+  --seed N             construction seed                        [1]
+  --no-min6            only avoid 4-cycles (faster build)
+
+fixed-point decoder options
+  --nh N               parallel CN lanes, must divide z         [32]
+  --ch-bits N          channel LLR bits                         [4]
+  --app-bits N         APP bits                                 [8]
+  --c2v-bits N         C2V bits incl. sign                      [6]
+  --norm N/S           normalised min-sum m*N>>S                [3/2 = 0.75]
+  --offset N           use offset min-sum with offset N instead of --norm
+  --iters N            max iterations                           [20]
+  --no-et              disable early termination
+
+sim options
+  --decoder fixed|float                                         [fixed]
+  --alpha A / --beta B float decoder normalisation / offset     [0.8 / 0]
+  --channel bsc|awgn                                            [bsc]
+  --points a,b,c       RBER values (bsc) or Eb/N0 dB (awgn)     [0.004,0.005,0.006]
+  --soft-bits N        awgn read resolution, 0 = unquantised    [3]
+  --step S             awgn soft threshold spacing / sigma      [0.5]
+  --hard-llr N         bsc integer LLR magnitude                [2^(ch-1)-1]
+  --frames N           max frames per point                     [500]
+  --errors N           stop point after N frame errors          [20]
+  --threads N                                                   [hw]
+  --sim-seed N                                                  [12345]
+  --fclk MHz           clock for throughput estimate            [250]
+)";
+
+struct Args {
+  std::string cmd;
+  std::map<std::string, std::string> kv;
+  bool has(const std::string& k) const { return kv.count(k) > 0; }
+  std::string str(const std::string& k, const std::string& d) const { return has(k) ? kv.at(k) : d; }
+  long num(const std::string& k, long d) const { return has(k) ? std::stol(kv.at(k)) : d; }
+  double real(const std::string& k, double d) const { return has(k) ? std::stod(kv.at(k)) : d; }
+};
+
+Args parse(int argc, char** argv) {
+  Args a;
+  if (argc < 2) throw std::runtime_error("missing command");
+  a.cmd = argv[1];
+  for (int i = 2; i < argc; ++i) {
+    std::string k = argv[i];
+    if (k.rfind("--", 0) != 0) throw std::runtime_error("unexpected argument " + k);
+    k = k.substr(2);
+    if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) a.kv[k] = argv[++i];
+    else a.kv[k] = "1";
+  }
+  return a;
+}
+
+QcCode get_code(const Args& a) {
+  if (a.has("code")) return QcCode::load(a.str("code", ""));
+  BuildParams p;
+  p.info_bits = int(a.num("info-bytes", 16512) * 8);
+  p.z = int(a.num("z", 256));
+  p.dv = int(a.num("dv", 4));
+  p.seed = uint64_t(a.num("seed", 1));
+  p.minimize6 = !a.has("no-min6");
+  if (a.has("rate")) {
+    const double R = a.real("rate", 0.9);
+    const double par = p.info_bits * (1.0 / R - 1.0);
+    p.parity_bits = int(std::lround(par / p.z)) * p.z;
+  } else if (a.has("parity-bytes")) {
+    p.parity_bits = int(a.num("parity-bytes", 2048) * 8);
+  } else {
+    const long cw = a.num("cw-bytes", 18560) * 8;
+    // Shortening means only info_bits of the info blocks are transmitted.
+    p.parity_bits = int(cw - p.info_bits);
+  }
+  auto t0 = std::chrono::steady_clock::now();
+  std::string log;
+  QcCode q = QcCode::build(p, &log);
+  double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::cerr << "built code in " << s << " s; " << log;
+  return q;
+}
+
+FixedConfig get_fixed(const Args& a) {
+  FixedConfig c;
+  c.nh = int(a.num("nh", 32));
+  c.ch_bits = int(a.num("ch-bits", 4));
+  c.app_bits = int(a.num("app-bits", 8));
+  c.c2v_bits = int(a.num("c2v-bits", 6));
+  if (a.has("offset")) {
+    c.norm_num = 0;
+    c.offset = int(a.num("offset", 1));
+  } else if (a.has("norm")) {
+    const std::string n = a.str("norm", "");
+    const auto pos = n.find('/');
+    if (pos == std::string::npos) throw std::runtime_error("--norm expects N/S");
+    c.norm_num = std::stoi(n.substr(0, pos));
+    c.norm_shift = std::stoi(n.substr(pos + 1));
+  }
+  c.max_iter = int(a.num("iters", 20));
+  c.early_term = !a.has("no-et");
+  return c;
+}
+
+std::vector<double> parse_list(const std::string& s) {
+  std::vector<double> v;
+  std::stringstream ss(s);
+  std::string tok;
+  while (std::getline(ss, tok, ',')) v.push_back(std::stod(tok));
+  return v;
+}
+
+int cmd_info(const Args& a) {
+  QcCode q = get_code(a);
+  std::cout << q.summary();
+  auto t0 = std::chrono::steady_clock::now();
+  CycleStats cs = q.count_cycles();
+  double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::cout << "  girth / short cycles : zero-weight base 4-cycles " << cs.cycles4 << ", 6-cycles " << cs.cycles6
+            << "  (x" << q.z << " in the lifted graph; " << s << " s)\n";
+  FixedConfig f = get_fixed(a);
+  std::cout << hw_report(q, f, a.real("fclk", 250), a.real("avg-iter", 3.0));
+  return 0;
+}
+
+int cmd_build(const Args& a) {
+  QcCode q = get_code(a);
+  const std::string out = a.str("out", "code.qc");
+  q.save(out);
+  std::cout << q.summary() << "saved " << out << "\n";
+  if (a.has("export")) {
+    q.export_rtl(a.str("export", "rtl_gen"));
+    std::cout << "exported RTL tables to " << a.str("export", "") << "\n";
+  }
+  return 0;
+}
+
+int cmd_sim(const Args& a) {
+  QcCode q = get_code(a);
+  std::cout << q.summary();
+  const FixedConfig fcfg = get_fixed(a);
+  FloatConfig flcfg;
+  flcfg.alpha = a.real("alpha", 0.8);
+  flcfg.beta = a.real("beta", 0.0);
+  flcfg.max_iter = fcfg.max_iter;
+  flcfg.early_term = fcfg.early_term;
+  const bool use_float = a.str("decoder", "fixed") == "float";
+
+  ChannelConfig cc;
+  cc.kind = a.str("channel", "bsc") == "awgn" ? ChannelConfig::AWGN : ChannelConfig::BSC;
+  cc.ch_bits = fcfg.ch_bits;
+  cc.hard_llr = int(a.num("hard-llr", 0));
+  cc.soft_bits = int(a.num("soft-bits", 3));
+  cc.step_sigma = a.real("step", 0.5);
+  cc.llr_scale = a.real("llr-scale", 0.0);
+
+  const auto points = parse_list(a.str("points", cc.kind == ChannelConfig::BSC ? "0.004,0.005,0.006" : "4,4.25,4.5"));
+  const long max_frames = a.num("frames", 500);
+  const long max_errors = a.num("errors", 20);
+  const int nthreads = int(a.num("threads", std::max(1u, std::thread::hardware_concurrency())));
+  const uint64_t sim_seed = uint64_t(a.num("sim-seed", 12345));
+
+  if (use_float) {
+    std::cout << "decoder: float layered min-sum, " << (flcfg.beta > 0 ? "offset beta=" : "normalised alpha=")
+              << (flcfg.beta > 0 ? flcfg.beta : flcfg.alpha) << ", max_iter " << flcfg.max_iter << "\n";
+  } else {
+    std::cout << "decoder: fixed nh=" << fcfg.nh << " ch/app/c2v bits=" << fcfg.ch_bits << "/" << fcfg.app_bits << "/"
+              << fcfg.c2v_bits << " "
+              << (fcfg.norm_num ? "norm " + std::to_string(fcfg.norm_num) + "/2^" + std::to_string(fcfg.norm_shift)
+                                : "offset " + std::to_string(fcfg.offset))
+              << ", max_iter " << fcfg.max_iter << "\n";
+  }
+  std::printf("%-10s %8s %6s %10s %10s %8s %6s %6s  %s\n", "point", "frames", "fe", "FER", "BER(info)", "avg_it",
+              "undet", "fail", "channel");
+
+  for (double pt : points) {
+    Channel ch(cc, pt, q.rate());
+    std::atomic<long> next{0}, frames{0}, fe{0}, bit_err{0}, undet{0}, nfail{0}, layers{0};
+    std::atomic<bool> stop{false};
+    auto worker = [&]() {
+      Encoder enc(q);
+      std::unique_ptr<FixedDecoder> fdec;
+      std::unique_ptr<FloatDecoder> fldec;
+      if (use_float) fldec = std::make_unique<FloatDecoder>(q, flcfg);
+      else fdec = std::make_unique<FixedDecoder>(q, fcfg);
+      std::vector<uint8_t> info(q.info_bits), hard;
+      std::vector<int8_t> lq(q.n_tx());
+      std::vector<double> ld(q.n_tx());
+      while (!stop) {
+        const long f = next++;
+        if (f >= max_frames) break;
+        std::mt19937_64 rng(sim_seed ^ (uint64_t(f) * 0x9E3779B97F4A7C15ull) ^ uint64_t(std::llround(pt * 1e6)));
+        for (auto& b : info) b = rng() & 1;
+        const auto cw = enc.encode(info);
+        const auto tx = to_tx(q, cw);
+        DecodeResult r;
+        if (use_float) {
+          ch.transmit(tx.data(), q.n_tx(), rng, nullptr, ld.data());
+          r = fldec->decode(ld.data(), hard);
+        } else {
+          ch.transmit(tx.data(), q.n_tx(), rng, lq.data(), nullptr);
+          r = fdec->decode(lq.data(), hard);
+        }
+        long be = 0;
+        for (int i = 0; i < q.info_bits; ++i) be += hard[i] != info[i];
+        if (!r.converged) ++nfail;
+        if (be) {
+          ++fe;
+          bit_err += be;
+          if (r.converged) ++undet;
+        }
+        layers += r.layers;
+        ++frames;
+        if (fe >= max_errors) stop = true;
+      }
+    };
+    std::vector<std::thread> th;
+    for (int i = 0; i < nthreads; ++i) th.emplace_back(worker);
+    for (auto& t : th) t.join();
+    const double nf = double(frames);
+    std::printf("%-10g %8ld %6ld %10.3e %10.3e %8.2f %6ld %6ld  %s\n", pt, long(frames), long(fe), fe / nf,
+                bit_err / (nf * q.info_bits), layers / (nf * q.mb), long(undet), long(nfail), ch.describe().c_str());
+    std::fflush(stdout);
+  }
+  if (!use_float) std::cout << "\n" << hw_report(q, fcfg, a.real("fclk", 250), a.real("avg-iter", 3.0));
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    if (argc < 2 || std::string(argv[1]) == "-h" || std::string(argv[1]) == "--help") {
+      std::cout << kUsage;
+      return argc < 2;
+    }
+    Args a = parse(argc, argv);
+    if (a.cmd == "build") return cmd_build(a);
+    if (a.cmd == "info") return cmd_info(a);
+    if (a.cmd == "sim") return cmd_sim(a);
+    std::cerr << kUsage;
+    return 1;
+  } catch (const std::exception& e) {
+    std::cerr << "error: " << e.what() << "\n";
+    return 1;
+  }
+}
