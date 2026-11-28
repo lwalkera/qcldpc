@@ -83,6 +83,11 @@ FixedDecoder::FixedDecoder(const QcCode& code, const FixedConfig& cfg) : code_(c
   for (int l = 0; l < code.mb; ++l)
     for (int e : sch.order[l]) lay_[l].push_back(code.layers[l][e]);
   gstart_ = sch.group_start;
+  ob_app_.assign(cfg.nh, 0);
+  ob_m1_.assign(cfg.nh, 0);
+  ob_m2_.assign(cfg.nh, 0);
+  ob_sp_.assign(cfg.nh, 0);
+  ob_idx_.assign(cfg.nh, 0);
   set_llr_lut(cfg.llr_lut.empty() ? default_llr_lut(cfg.read_bits, cfg.ch_bits) : cfg.llr_lut);
 }
 
@@ -131,6 +136,7 @@ DecodeResult FixedDecoder::decode(const int8_t* llr, std::vector<uint8_t>& hard)
   for (int it = 0; it < cfg_.max_iter && !res.converged; ++it) {
     for (int l = 0; l < q.mb; ++l) {
       const bool clean = process_layer(l);
+      if (obs_) obs_->layer_done(l, clean);
       ++res.layers;
       if (cfg_.early_term) {
         clean_run = clean ? clean_run + 1 : 0;
@@ -204,7 +210,9 @@ bool FixedDecoder::process_layer(int l) {
       idx_[row] = uint16_t(lidx_[t]);
       sp_[row] = lsp_[t];
       if (lpar_[t]) clean = false;
+      if (obs_) ob_m1_[t] = m1_[row], ob_m2_[t] = m2_[row], ob_idx_[t] = idx_[row], ob_sp_[t] = sp_[row];
     }
+    if (obs_) obs_->c2v_write(l, k, g, ob_m1_.data(), ob_m2_.data(), ob_idx_.data(), ob_sp_.data());
     // ---- phase 2: APP = Q + R_new, write back ----
     for (int e = 0; e < dc; ++e) {
       const int u = (g + E[e].shift) % z;
@@ -220,7 +228,9 @@ bool FixedDecoder::process_layer(int l) {
         int bank = rot + t;
         if (bank >= nh) bank -= nh;
         app_[size_t(bank) * wpb_ + addr] = int16_t(A);
+        if (obs_) ob_app_[bank] = int16_t(A);
       }
+      if (obs_) obs_->app_write(l, k, e, int(addr), ob_app_.data());
     }
   }
   return clean;

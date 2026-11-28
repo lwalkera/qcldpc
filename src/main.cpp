@@ -15,6 +15,7 @@
 #include "qcldpc/decoder.hpp"
 #include "qcldpc/encoder.hpp"
 #include "qcldpc/schedule.hpp"
+#include "qcldpc/vectors.hpp"
 
 using namespace qcldpc;
 
@@ -28,6 +29,7 @@ commands
   sched   pipeline-hazard model: natural vs optimised schedule for --nh
           (--export DIR writes the schedule ROMs)
   sim     Monte-Carlo FER/BER simulation
+  vectors testbench vectors (--out DIR); see FORMAT.txt written there
 
 code options (used when --code is not given)
   --code FILE          load a code saved by 'build'
@@ -71,7 +73,16 @@ sim options
   --sched natural|opt  decoder edge/group order (results are identical;
                        internal C2V index state follows the schedule) [natural]
 
-pipeline options (sched, info, build --export)
+vectors options (also: channel, decoder and pipeline options)
+  --out DIR            output directory                         [vectors]
+  --points a,b,...     channel points, 0 = noiseless            [bsc 0,0.003,0.006,0.0085
+                                                                 awgn 0,4.4,4.2,4.0]
+  --frames-per-point N                                          [1]
+  --vec-seed N                                                  [1]
+  --trace-iters N      iterations of memory traffic to dump, 0 = all [0]
+  --sched natural|opt  (default opt for vectors)
+
+pipeline options (sched, info, build --export, vectors)
   --latency N          last APP read issue -> first write issue [8]
   --w2r N              write issue -> earliest read that sees it [1]
   --qbufs N            Q buffers (groups in flight)              [2]
@@ -191,6 +202,29 @@ int cmd_info(const Args& a) {
   const PipeParams pp = get_pipe(a, f.nh);
   const PipeStats ps = simulate_pipeline(q, optimize_schedule(q, pp), pp);
   std::cout << hw_report(q, f, a.real("fclk", 250), a.real("avg-iter", 3.0), pp.latency, &ps);
+  return 0;
+}
+
+int cmd_vectors(const Args& a) {
+  QcCode q = get_code(a);
+  VectorConfig vc;
+  vc.dec = get_fixed(a);
+  const bool awgn = a.str("channel", "bsc") == "awgn";
+  vc.chan.kind = awgn ? ChannelConfig::AWGN : ChannelConfig::BSC;
+  vc.chan.step_sigma = a.real("step", 0.5);
+  vc.points = parse_list(a.str("points", awgn ? "0,4.4,4.2,4.0" : "0,0.003,0.006,0.0085"));
+  vc.frames_per_point = int(a.num("frames-per-point", 1));
+  vc.seed = uint64_t(a.num("vec-seed", 1));
+  vc.trace_iters = int(a.num("trace-iters", 0));
+  vc.pipe = get_pipe(a, vc.dec.nh);
+  const bool opt = a.str("sched", "opt") == "opt";
+  if (!opt && a.str("sched", "opt") != "natural") throw std::runtime_error("--sched expects natural or opt");
+  vc.dec.schedule = opt ? optimize_schedule(q, vc.pipe) : Schedule::natural(q, vc.dec.nh);
+  const std::string out = a.str("out", "vectors");
+  std::cout << q.summary();
+  std::cout << write_test_vectors(q, vc, out);
+  std::cout << "wrote vectors, code tables and the nh=" << vc.dec.nh << " " << (opt ? "optimised" : "natural")
+            << " schedule to " << out << "\n";
   return 0;
 }
 
@@ -375,6 +409,7 @@ int main(int argc, char** argv) {
     if (a.cmd == "build") return cmd_build(a);
     if (a.cmd == "info") return cmd_info(a);
     if (a.cmd == "sched") return cmd_sched(a);
+    if (a.cmd == "vectors") return cmd_vectors(a);
     if (a.cmd == "sim") return cmd_sim(a);
     std::cerr << kUsage;
     return 1;

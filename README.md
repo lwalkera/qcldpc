@@ -12,6 +12,9 @@ cmake -S . -B build && cmake --build build -j && ./build/qcldpc_tests
 ./build/qcldpc sim  --channel awgn --read-bits 3 --points 3.8,4.0          # 3-bit soft read
 ./build/qcldpc sim  --channel awgn --read-bits 3 --llr-lut 7,5,3,1,-1,-3,-5,-7   # fixed LUT
 ./build/qcldpc build --out codes/x.qc --export codes/rtl_x   # code + RTL ROM images
+./build/qcldpc sched                                  # pipeline-hazard model for --nh
+./build/qcldpc vectors --out vectors                  # SV testbench vectors (hard read)
+./build/qcldpc vectors --out vectors_soft --channel awgn   # 3-bit soft-read vectors
 ```
 
 Parameters: `--info-bytes`, `--cw-bytes` / `--parity-bytes` / `--rate`, `--z`
@@ -190,13 +193,55 @@ overlapped pipeline would read stale APP data 15 times per iteration.
 * `stall_nh<N>.mem`: a stall table, written only if some stall remains.
 
 
+## Test vectors
+
+`qcldpc vectors --out DIR` writes a self-contained, deterministic set for the
+SystemVerilog testbench. It includes the code tables, the Nh = 64 optimised
+schedule ROMs, the LUT, and one directory per frame. Default frames: BSC at
+RBER 0 (noiseless), 0.003, 0.006 and 0.0085 (fails after 20 iterations). With
+`--channel awgn` the frames are 3-bit soft reads at 0, 4.4, 4.2 and 4.0 dB. Use
+`--points` and `--frames-per-point` for other sets, and `--trace-iters N` to
+limit the memory-traffic dump. Generation takes about a second. The default
+set is about 38 MB, mostly the failing frame, so `vectors/` is git-ignored.
+
+Each frame contains:
+* `read.mem`: the read patterns the decoder consumes.
+* `info.mem` / `parity.mem`: also usable as encoder vectors.
+* `app_wr.mem`: every APP write in issue order, as {bank address, Nh bank
+  values}.
+* `c2v_wr.mem`: every group's new compressed C2V records.
+* `layer.mem`: each layer's early-termination clean flag.
+* `hard.mem`: the decoded bytes.
+* `expect.svh`: converged, layers, line counts and error counts.
+
+The RTL is in-order and its timing doesn't depend on the data, so a testbench
+can compare the APP write port and the C2V write port line by line. The first
+mismatch then points to the exact layer, group and edge. Bit layouts are in
+`FORMAT.txt` and widths in `vectors_pkg.sv`. Bytes are LSB-first: bit p is
+bit p % 8 of byte p / 8.
+
+`tb/run_vectors.sh DIR` builds `tb/vec_replay_tb.sv` with Verilator (5.020
+tested) against a set's generated packages. It replays every vector in a real
+simulator, exiting non-zero on any mismatch, in about 10 s for the default set.
+The testbench checks that `$readmemh` reads the format as documented, and is the
+starting point for the decoder testbench: there `app_wr.mem` becomes the
+reference for the RTL's APP write port.
+
+The C++ test suite does the same replay using only those files. It rebuilds the
+APP image from `read.mem` + `lut.mem`, and checks every write address against
+the exported `sched_nh<N>.mem` / `group_start_nh<N>.mem`. It applies the
+writes and checks the result against `hard.mem`, and re-encodes `info.mem`
+against `parity.mem`.
+
 ## Layout
 
 ```
-include/qcldpc/  code.hpp encoder.hpp decoder.hpp channel.hpp schedule.hpp
+include/qcldpc/  code.hpp encoder.hpp decoder.hpp channel.hpp schedule.hpp vectors.hpp
 src/             code.cpp (construction, cycles, I/O, RTL export) encoder.cpp decoder.cpp channel.cpp
-                 schedule.cpp (pipeline model, schedule optimiser, schedule ROM export) main.cpp
+                 schedule.cpp (pipeline model, schedule optimiser, schedule ROM export)
+                 vectors.cpp (testbench vector dump) main.cpp
 tests/           test_qcldpc.cpp
+tb/              vec_replay_tb.sv, run_vectors.sh (Verilator replay of a vector set)
 codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem,
                  sched_nh64.mem, group_start_nh64.mem, qc_sched_nh64_pkg.sv)
 ```
@@ -205,10 +250,9 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
 
 1. Error-floor work: trapping-set-aware construction, longer runs or
    importance sampling, a bit-flipping first pass for low-RBER pages.
-2. Test-vector dump (read patterns, per-layer APP snapshots, final hard
-   decisions) for SV testbench comparison, using the Nh = 64 schedule.
-3. Cheaper early termination, or a bit-flipping first pass. Confirming
+2. Cheaper early termination, or a bit-flipping first pass. Confirming
    convergence costs about one iteration per page, most of the 2.4 iterations
    at low RBER.
-4. RTL: encoder, then decoder datapath (lane CNU, rotator, RAM banks, control
-   from `sched_nh64.mem` and `group_start_nh64.mem`).
+3. RTL: encoder, then decoder datapath (lane CNU, rotator, RAM banks, control
+   from `sched_nh64.mem` and `group_start_nh64.mem`), checked against
+   `qcldpc vectors`.

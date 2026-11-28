@@ -3,13 +3,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 
 #include "qcldpc/channel.hpp"
 #include "qcldpc/code.hpp"
 #include "qcldpc/decoder.hpp"
 #include "qcldpc/encoder.hpp"
 #include "qcldpc/schedule.hpp"
+#include "qcldpc/vectors.hpp"
 
 using namespace qcldpc;
 
@@ -351,6 +354,167 @@ static void test_pipeline(const QcCode& q, int nh, bool expect_stall_free) {
               sd.cycles_per_iter, sn.cycles_per_iter, stale, so.cycles_per_iter, so.ideal_per_iter);
 }
 
+// ---- test-vector replay -------------------------------------------------
+// Reads the dumped files back with nothing but the documented formats.
+static std::vector<std::vector<uint8_t>> read_mem(const std::string& path) {  // LSB-first bits per line
+  std::vector<std::vector<uint8_t>> out;
+  std::ifstream f(path);
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.empty()) continue;
+    std::vector<uint8_t> bits;
+    for (int i = int(line.size()) - 1; i >= 0; --i) {
+      const char c = line[i];
+      const int v = c <= '9' ? c - '0' : c - 'a' + 10;
+      for (int b = 0; b < 4; ++b) bits.push_back(uint8_t((v >> b) & 1));
+    }
+    out.push_back(bits);
+  }
+  return out;
+}
+static long field(const std::vector<uint8_t>& bits, int pos, int w, bool is_signed = false) {
+  long v = 0;
+  for (int i = 0; i < w; ++i) v |= long(pos + i < int(bits.size()) ? bits[pos + i] : 0) << i;
+  if (is_signed && w > 0 && (v >> (w - 1)) & 1) v -= 1L << w;
+  return v;
+}
+static long expect_param(const std::string& path, const std::string& name) {
+  std::ifstream f(path);
+  std::string line;
+  while (std::getline(f, line))
+    if (line.find(" " + name + " ") != std::string::npos) {
+      const auto eq = line.find('=');
+      std::string v = line.substr(eq + 1);
+      const auto q = v.find('\'');
+      if (q != std::string::npos) v = v.substr(q + 2);
+      return std::stol(v);
+    }
+  return -1;
+}
+static int clog2i(long v) {
+  int b = 0;
+  while ((1L << b) < v) ++b;
+  return b;
+}
+
+static void test_vectors(const QcCode& q, int nh) {
+  std::printf("test-vector replay (nh=%d): ", nh);
+  namespace fs = std::filesystem;
+  const std::string dir = (fs::temp_directory_path() / ("qcldpc_vec_test_" + std::to_string(nh))).string();
+  fs::remove_all(dir);
+  VectorConfig vc;
+  vc.dec.nh = nh;
+  vc.dec.max_iter = 8;
+  vc.pipe.nh = nh;
+  vc.dec.schedule = optimize_schedule(q, vc.pipe);
+  vc.points = {0, 0.01, 0.05};  // noiseless, correctable, (likely) failing
+  write_test_vectors(q, vc, dir);
+
+  const int G = q.z / nh, app_bits = vc.dec.app_bits, app_max = (1 << (app_bits - 1)) - 1;
+  const int waddr = clog2i(long(q.nb) * G), magb = vc.dec.c2v_bits - 1, widx = clog2i(q.max_row_degree());
+  const int rec = 2 * magb + widx + 1;
+  const int wcol = std::max(1, clog2i(q.nb)), wsh = std::max(1, clog2i(q.z));
+  // Schedule from the exported ROMs.
+  const auto srom = read_mem(dir + "/sched_nh" + std::to_string(nh) + ".mem");
+  const auto grom = read_mem(dir + "/group_start_nh" + std::to_string(nh) + ".mem");
+  std::vector<std::vector<Edge>> sched(q.mb);
+  {
+    int l = 0;
+    for (const auto& w : srom) {
+      sched[l].push_back({int(field(w, wsh, wcol)), int(field(w, 0, wsh))});
+      if (field(w, wcol + wsh, 1)) ++l;
+    }
+    CHECK(l == q.mb);
+  }
+  CHECK(int(grom.size()) == q.mb);
+  std::vector<int> lut;
+  for (const auto& w : read_mem(dir + "/lut.mem")) lut.push_back(int(field(w, 0, vc.dec.ch_bits, true)));
+  CHECK(lut == default_llr_lut(1, vc.dec.ch_bits));
+
+  Encoder enc(q);
+  int converged = 0;
+  for (int v = 0; v < 3; ++v) {
+    char name[16];
+    std::snprintf(name, sizeof name, "/vec%03d", v);
+    const std::string vd = dir + name;
+    const long layers = expect_param(vd + "/expect.svh", "VEC_LAYERS");
+    const bool conv = expect_param(vd + "/expect.svh", "VEC_CONVERGED") == 1;
+    converged += conv;
+    // Encoder vectors.
+    const auto info_b = read_mem(vd + "/info.mem");
+    std::vector<uint8_t> info(q.info_bits);
+    for (int i = 0; i < q.info_bits; ++i) info[i] = uint8_t(field(info_b[i / 8], i % 8, 1));
+    const auto cw = enc.encode(info);
+    const auto par_b = read_mem(vd + "/parity.mem");
+    bool par_ok = int(par_b.size()) * 8 == q.parity_bits();
+    for (int j = 0; j < q.parity_bits() && par_ok; ++j)
+      par_ok = field(par_b[j / 8], j % 8, 1) == cw[size_t(q.kb) * q.z + j];
+    CHECK(par_ok);
+    // Initial APP image (codeword order) from read.mem + lut.mem.
+    const auto rd = read_mem(vd + "/read.mem");
+    CHECK(int(rd.size()) == q.n_tx());
+    std::vector<int> app(q.n_full());
+    for (int p = 0; p < q.n_full(); ++p) {
+      const int t = q.full_to_tx(p);
+      app[p] = t < 0 ? app_max : lut[field(rd[t], 0, 1)];
+    }
+    // Replay every APP write; addresses must follow the exported schedule.
+    const auto aw = read_mem(vd + "/app_wr.mem");
+    size_t li = 0;
+    bool addr_ok = true;
+    for (long n = 0; n < layers && addr_ok; ++n) {
+      const int l = int(n % q.mb);
+      for (int k = 0; k < G && addr_ok; ++k) {
+        const int g = (int(field(grom[l], 0, std::max(1, clog2i(G)))) + k) % G;
+        for (const Edge& e : sched[l]) {
+          if (li >= aw.size()) { addr_ok = false; break; }
+          const auto& w = aw[li++];
+          const long addr = field(w, nh * app_bits, waddr);
+          if (addr != long(e.col) * G + (g + e.shift) % G) { addr_ok = false; break; }
+          for (int b = 0; b < nh; ++b)
+            app[size_t(addr / G) * q.z + size_t(b) * G + addr % G] = int(field(w, b * app_bits, app_bits, true));
+        }
+      }
+    }
+    CHECK(addr_ok);
+    CHECK(li == aw.size() && long(aw.size()) == expect_param(vd + "/expect.svh", "VEC_APP_WRITES"));
+    const auto hb = read_mem(vd + "/hard.mem");
+    bool hard_ok = true;
+    long be = 0;
+    for (int i = 0; i < q.info_bits; ++i) {
+      const long h = field(hb[i / 8], i % 8, 1);
+      hard_ok &= h == long(app[i] < 0);
+      be += h != info[i];
+    }
+    CHECK(hard_ok);  // replayed APP signs == dumped hard decisions
+    CHECK(be == expect_param(vd + "/expect.svh", "VEC_INFO_BIT_ERRORS"));
+    if (conv) CHECK(be == 0);
+    // C2V records and layer flags.
+    const auto c2 = read_mem(vd + "/c2v_wr.mem");
+    CHECK(long(c2.size()) == layers * G);
+    bool rec_ok = true;
+    for (size_t i = 0; i < c2.size(); ++i) {
+      const int dc = int(sched[(i / G) % q.mb].size());
+      for (int t = 0; t < nh; ++t) {
+        const long m1 = field(c2[i], t * rec, magb), m2 = field(c2[i], t * rec + magb, magb);
+        const long ix = field(c2[i], t * rec + 2 * magb, widx);
+        rec_ok &= m1 <= m2 && ix < dc;
+      }
+    }
+    CHECK(rec_ok);
+    const auto lf = read_mem(vd + "/layer.mem");
+    CHECK(long(lf.size()) == layers);
+    if (conv) {
+      bool tail = lf.size() >= size_t(q.mb);
+      for (size_t i = lf.size() - q.mb; tail && i < lf.size(); ++i) tail = field(lf[i], 0, 1) == 1;
+      CHECK(tail);  // early termination = MB clean layers in a row
+    }
+  }
+  CHECK(converged >= 2);
+  fs::remove_all(dir);
+  std::printf("ok (%d/3 converged)\n", converged);
+}
+
 int main() {
   QcCode s = small_code();
   std::printf("%s", s.summary().c_str());
@@ -367,6 +531,7 @@ int main() {
   test_schedule_invariance(s, 64, 0.01, 5);
   test_pipeline(s, 16, false);
   test_pipeline(s, 64, false);
+  test_vectors(s, 16);
 
   // Full-size default NAND code (16 KiB + 144 B metadata in an 18352 B page).
   BuildParams p;

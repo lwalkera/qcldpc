@@ -70,6 +70,20 @@ struct DecodeResult {
   int layers = 0;          // layers processed (iterations = layers / mb)
 };
 
+// Optional hook that sees the decoder's memory traffic in RTL issue order
+// (layer, group slot, schedule position). Used for the testbench vector dump.
+class DecodeObserver {
+ public:
+  virtual ~DecodeObserver() = default;
+  // One APP write: all Nh banks at bank address addr (= col * G + a).
+  // bank_data[b] is the value written to bank b.
+  virtual void app_write(int /*layer*/, int /*slot*/, int /*pos*/, int /*addr*/, const int16_t* /*bank_data*/) {}
+  // New compressed C2V records of one group, in lane order (row = layer*z + group + lane*G).
+  virtual void c2v_write(int /*layer*/, int /*slot*/, int /*group*/, const uint8_t* /*m1*/, const uint8_t* /*m2*/,
+                         const uint16_t* /*idx*/, const uint8_t* /*sp*/) {}
+  virtual void layer_done(int /*layer*/, bool /*clean*/) {}
+};
+
 class FixedDecoder {
  public:
   FixedDecoder(const QcCode& code, const FixedConfig& cfg);
@@ -80,6 +94,8 @@ class FixedDecoder {
   DecodeResult decode(const int8_t* llr, std::vector<uint8_t>& hard);
   // Replace the LUT at run time (validated like the constructor's).
   void set_llr_lut(const std::vector<int>& lut);
+  // Observer for the next decodes (nullptr = none). Not owned.
+  void set_observer(DecodeObserver* obs) { obs_ = obs; }
   const FixedConfig& config() const { return cfg_; }
 
  private:
@@ -102,6 +118,10 @@ class FixedDecoder {
   std::vector<uint8_t> hd_;                  // APP sign at read [e][lane]
   std::vector<int> lm1_, lm2_, lidx_;        // lane running state
   std::vector<uint8_t> lsp_, lpar_;
+  DecodeObserver* obs_ = nullptr;
+  std::vector<int16_t> ob_app_;              // observer buffers
+  std::vector<uint8_t> ob_m1_, ob_m2_, ob_sp_;
+  std::vector<uint16_t> ob_idx_;
 };
 
 struct FloatConfig {
