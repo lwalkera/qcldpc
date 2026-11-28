@@ -156,10 +156,64 @@ pipeline drains (`cost_it` in `sim`):
 it sustains 400 Mbit/s up to about RBER 0.0069. Without overlap, it does so up
 to about 0.006. With the earlier full-sweep early termination, those limits
 were 0.0065 and 0.0055.
-Storage is about the same as at Nh = 32: 64 APP banks of 2296 × 8 b, one BRAM36
-each. The cost is lanes and two 64 × 8 b, 6-stage rotators. Pages that hit
+Block RAM is about the same as at Nh = 32 (see *FPGA target*). The cost is
+lanes and two 64 × 8 b, 6-stage rotators. Pages that hit
 max iterations, or need a soft re-read, need an input queue to absorb them,
 because a 20-iteration page takes about 2.7× the per-page budget.
+
+## FPGA target: AMD 7-series (Artix-7 / Kintex-7)
+
+`qcldpc info` maps every decoder memory onto RAMB36E1/RAMB18E1 as simple
+dual-port RAM, picking the cheapest aspect ratio including 512 × 72, and lists
+the parts it fits (`include/qcldpc/fpga.hpp`). The mapping uses two facts about
+the architecture:
+* **APP:** all Nh lanes read and write the same address. The "Nh banks" are
+  one 2296 × 512 b RAM followed by the rotator, not 64 separate RAMs.
+* **C2V records:** they are read and written once per group, at least 38
+  cycles apart. They go through a 36-bit port in 31 beats: 7 RAMB36 instead
+  of 16 at full width.
+
+Nh = 64, hard read / 3-bit soft read:
+
+| memory | shape | RAMB36 |
+|---|---|---|
+| APP 2296 × 512 | 5 × 15 of 512×36 (RAMB18) | 37.5 |
+| C2V signs 8732 × 64 | 9 × 2 of 1024×36 | 18 |
+| Q FIFO + read hard decision 78 × 576 | 8 of 512×72 | 8 |
+| C2V records (time-multiplexed) | 7 of 1024×36 | 7 |
+| input buffer (next page) | | 4 / 12 |
+| output buffer (decoded page) | | 4 |
+| schedule ROM 2183 × 19 | | 2.5 |
+| **total** | | **81 / 89** |
+
+Nh = 32 needs 75 / 83 and Nh = 128 needs 95 / 103. Logic estimate for Nh = 64,
+not synthesised: about 100 LUTs and 80 FFs per lane, about 3 k LUTs for the
+two rotators (4:1 mux per LUT, 3 levels) and 1–2 k for control. That's
+roughly 11 k LUTs and 9 k FFs, and needs no DSPs.
+
+| part | RAMB36 | LUTs | decoder (Nh = 64) uses |
+|---|---|---|---|
+| XC7A75T | 105 | 47 k | 77% / 85% of block RAM: tight next to a NAND and USB controller and the encoder |
+| **XC7A100T** | 135 | 63 k | 60% / 66% |
+| **XC7K70T** | 135 | 41 k | 60% / 66% |
+| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 27% |
+
+**Clock and lanes.** Block RAM isn't the limit. The datapath is short:
+subtract, saturate, 5-bit min compare, 4:1-mux rotator stages. 200 MHz is a
+realistic target on Kintex-7 (all grades) and Artix-7 -2/-3. On Artix-7 -1,
+plan for about 150–180 MHz. That is an engineering estimate until the RTL is
+synthesised. Iteration budget per page at 400 Mbit/s (8732 cycles/iteration at
+Nh = 64), and the RBER where the measured cost reaches it:
+
+| clock | Nh = 64 budget | 400 Mbit/s up to RBER | Nh = 128 budget |
+|---|---|---|---|
+| 150 MHz | 5.6 | ≈ 0.006 | 11.3 (≈ 0.0075) |
+| 180 MHz | 6.8 | ≈ 0.0066 | 13.5 |
+| 200 MHz | 7.5 | ≈ 0.0069 | 15.0 |
+
+Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or XC7K70T and up.**
+On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
+costs 14 more RAMB36 and about 6 k LUTs, and restores the margin.
 
 ## Early termination
 
@@ -278,10 +332,10 @@ against `parity.mem`.
 ## Layout
 
 ```
-include/qcldpc/  code.hpp encoder.hpp decoder.hpp channel.hpp schedule.hpp vectors.hpp
+include/qcldpc/  code.hpp encoder.hpp decoder.hpp channel.hpp schedule.hpp vectors.hpp fpga.hpp
 src/             code.cpp (construction, cycles, I/O, RTL export) encoder.cpp decoder.cpp channel.cpp
                  schedule.cpp (pipeline model, schedule optimiser, schedule ROM export)
-                 vectors.cpp (testbench vector dump) main.cpp
+                 vectors.cpp (testbench vector dump) fpga.cpp (7-series block-RAM map) main.cpp
 tests/           test_qcldpc.cpp
 tb/              vec_replay_tb.sv, run_vectors.sh (Verilator replay of a vector set)
 codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem,

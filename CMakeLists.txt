@@ -17,7 +17,8 @@ add_library(qcldpc_core
   src/decoder.cpp
   src/channel.cpp
   src/schedule.cpp
-  src/vectors.cpp)
+  src/vectors.cpp
+  src/fpga.cpp)
 target_include_directories(qcldpc_core PUBLIC include)
 
 add_executable(qcldpc src/main.cpp)

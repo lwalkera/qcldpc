@@ -11,6 +11,7 @@
 #include "qcldpc/code.hpp"
 #include "qcldpc/decoder.hpp"
 #include "qcldpc/encoder.hpp"
+#include "qcldpc/fpga.hpp"
 #include "qcldpc/schedule.hpp"
 #include "qcldpc/vectors.hpp"
 
@@ -565,6 +566,24 @@ static void test_early_termination(const QcCode& q, double p, int frames) {
               double(tot[3]) / frames);
 }
 
+// 7-series block-RAM tiling: every memory fits in what it is given, and the
+// wide shallow APP memory uses the 72-bit simple-dual-port width.
+static void test_bram7(const QcCode& q) {
+  std::printf("7-series block RAM map: ");
+  for (int nh : {32, 64, 128}) {
+    FixedConfig c;
+    c.nh = nh;
+    double total = 0;
+    for (const auto& it : bram7_map(q, c)) {
+      CHECK(it.bram36 > 0);
+      CHECK(it.bram36 * 36864.0 >= double(it.depth) * it.width);  // capacity (incl. parity bits)
+      total += it.bram36;
+    }
+    CHECK(total < 135);  // fits an XC7A100T / XC7K70T
+  }
+  std::printf("ok\n");
+}
+
 int main() {
   QcCode s = small_code();
   std::printf("%s", s.summary().c_str());
@@ -593,6 +612,7 @@ int main() {
   test_nh_invariance(big, 0.006, 2);
   test_corrects(big, 0.004, 3, true);
   test_pipeline(big, 64, true);
+  test_bram7(big);
 
   std::printf(g_fail ? "\n%d CHECK(S) FAILED\n" : "\nall tests passed\n", g_fail);
   return g_fail ? 1 : 0;

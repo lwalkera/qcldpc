@@ -14,6 +14,7 @@
 #include "qcldpc/code.hpp"
 #include "qcldpc/decoder.hpp"
 #include "qcldpc/encoder.hpp"
+#include "qcldpc/fpga.hpp"
 #include "qcldpc/schedule.hpp"
 #include "qcldpc/vectors.hpp"
 
@@ -72,7 +73,7 @@ sim options
   --errors N           stop point after N frame errors          [20]
   --threads N                                                   [hw]
   --sim-seed N                                                  [12345]
-  --fclk MHz           clock for throughput estimate            [250]
+  --fclk MHz           clock for throughput estimate            [200]
   --sched natural|opt  decoder edge/group order (results are identical;
                        internal C2V index state follows the schedule) [natural]
 
@@ -211,7 +212,8 @@ int cmd_info(const Args& a) {
   std::cout << "]\n";
   const PipeParams pp = get_pipe(a, f.nh);
   const PipeStats ps = simulate_pipeline(q, optimize_schedule(q, pp), pp);
-  std::cout << hw_report(q, f, a.real("fclk", 250), a.real("avg-iter", 3.0), pp.latency, &ps);
+  std::cout << hw_report(q, f, a.real("fclk", 200), a.real("avg-iter", 3.0), pp.latency, &ps);
+  std::cout << fpga7_report(q, f, pp.qbufs);
   return 0;
 }
 
@@ -409,7 +411,7 @@ int cmd_sim(const Args& a) {
                 long(nfail), ch.describe().c_str());
     std::fflush(stdout);
   }
-  if (!use_float) std::cout << "\n" << hw_report(q, fcfg, a.real("fclk", 250), a.real("avg-iter", 3.0));
+  if (!use_float) std::cout << "\n" << hw_report(q, fcfg, a.real("fclk", 200), a.real("avg-iter", 3.0));
   return 0;
 }
 
