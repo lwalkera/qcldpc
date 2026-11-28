@@ -9,14 +9,15 @@ implementation.
 cmake -S . -B build && cmake --build build -j && ./build/qcldpc_tests
 ./build/qcldpc info                                   # default code + HW estimate
 ./build/qcldpc sim  --points 0.006,0.007,0.008        # hard-read (BSC) sweep
-./build/qcldpc sim  --channel awgn --soft-bits 3 --points 3.8,4.0
+./build/qcldpc sim  --channel awgn --read-bits 3 --points 3.8,4.0          # 3-bit soft read
+./build/qcldpc sim  --channel awgn --read-bits 3 --llr-lut 7,5,3,1,-1,-3,-5,-7   # fixed LUT
 ./build/qcldpc build --out codes/x.qc --export codes/rtl_x   # code + RTL ROM images
 ```
 
 Parameters: `--info-bytes`, `--cw-bytes` / `--parity-bytes` / `--rate`, `--z`
 (circulant size), `--dv` (info column weight), `--seed`; decoder `--nh`
 (parallel lanes), `--ch-bits/--app-bits/--c2v-bits`, `--norm N/S` or
-`--offset N`, `--iters`. Run `qcldpc --help` for the full list.
+`--offset N`, `--iters`, `--read-bits 1|3`, `--llr-lut a,b,...`. Run `qcldpc --help` for the full list.
 
 ## Default code
 
@@ -34,6 +35,18 @@ If `info_bits` isn't a multiple of z, the tail of the last info block is
 shortened (fixed to 0, not stored, and loaded as +max LLR in the decoder).
 
 ## Architecture being modelled
+
+* **Input: hard or 3-bit soft read through an LLR LUT.** Each codeword bit
+  arrives as a read pattern of `read_bits` bits (1 = hard read, 3 = 3-bit
+  soft read; 1–4 supported), and the decoder maps it to a channel LLR with a
+  run-time configurable table `llr_lut[2^read_bits]` of signed `ch_bits`
+  values (CSRs in the RTL). Pattern 0 is the most confident '0' and
+  2^k−1 the most confident '1', so the MSB is the hard-read bit. A device
+  that delivers hard bit + soft bits in another order only needs the LUT
+  permuted to match. Entries may be asymmetric (NAND 0→1 and 1→0 error rates
+  differ) or 0 (erasure). In `sim`, without `--llr-lut` the LUT is matched to
+  the channel at each point. With `--llr-lut` it stays fixed, as it would in
+  a real controller.
 
 Most of the logic saving comes from the partial-parallel memory organisation
 of Zhang et al. (arXiv 2110.07906, §III-A), applied to a plain QC-LDPC layered
@@ -68,7 +81,8 @@ columns per processing step, no full-matrix wiring) comes from this
 organisation without their register-rotation of the whole APP vector, which
 would not scale to 148 k bits.
 
-**Bit-exact contract for the RTL:** the edge order inside each layer
+**Bit-exact contract for the RTL:** the channel LLR is `llr_lut[pattern]`
+with no further scaling. The edge order inside each layer
 (`schedule.mem` order) sets min1 tie-breaking (strict `<`, so the first minimum
 wins). Saturation is symmetric `±(2^(b-1)-1)`, magnitudes clip to c2v width
 before the min compare, and LLR > 0 means bit 0. Group order within a layer is

@@ -12,6 +12,7 @@
 using namespace qcldpc;
 
 static int g_fail = 0;
+static const double SOFT_EBN0 = 4.0;  // small code: hard read ~57% FER, 3-bit soft 0/300
 #define CHECK(cond)                                                     \
   do {                                                                  \
     if (!(cond)) {                                                      \
@@ -110,8 +111,8 @@ static void test_nh_invariance(const QcCode& q, double p, int frames) {
   for (int f = 0; f < frames; ++f) {
     auto cw = enc.encode(rand_bits(q.info_bits, rng));
     auto tx = to_tx(q, cw);
-    std::vector<int8_t> llr(q.n_tx());
-    ch.transmit(tx.data(), q.n_tx(), rng, llr.data(), nullptr);
+    std::vector<uint8_t> rd(q.n_tx());
+    ch.transmit(tx.data(), q.n_tx(), rng, rd.data(), nullptr);
     std::vector<uint8_t> ref_hard;
     DecodeResult ref;
     for (size_t k = 0; k < nhs.size(); ++k) {
@@ -120,7 +121,7 @@ static void test_nh_invariance(const QcCode& q, double p, int frames) {
       cfg.max_iter = 10;
       FixedDecoder dec(q, cfg);
       std::vector<uint8_t> hard;
-      auto r = dec.decode(llr.data(), hard);
+      auto r = dec.decode_read(rd.data(), hard);
       if (k == 0) {
         ref = r, ref_hard = hard;
         conv += r.converged;
@@ -151,17 +152,115 @@ static void test_corrects(const QcCode& q, double p, int frames, bool fixed) {
   for (int f = 0; f < frames; ++f) {
     auto cw = enc.encode(rand_bits(q.info_bits, rng));
     auto tx = to_tx(q, cw);
-    std::vector<int8_t> lq(q.n_tx());
+    std::vector<uint8_t> rd(q.n_tx());
     std::vector<double> ld(q.n_tx());
-    ch.transmit(tx.data(), q.n_tx(), rng, lq.data(), ld.data());
-    for (int i = 0; i < q.n_tx(); ++i) raw += (lq[i] < 0) != tx[i];
+    ch.transmit(tx.data(), q.n_tx(), rng, rd.data(), ld.data());
+    for (int i = 0; i < q.n_tx(); ++i) raw += rd[i] != tx[i];
     std::vector<uint8_t> hard;
-    auto r = fixed ? fd.decode(lq.data(), hard) : fl.decode(ld.data(), hard);
+    auto r = fixed ? fd.decode_read(rd.data(), hard) : fl.decode(ld.data(), hard);
     ok += r.converged && hard == cw;
   }
   CHECK(raw > 0);
   CHECK(ok == frames);
   std::printf("ok (%d/%d, %ld raw errors)\n", ok, frames, raw);
+}
+
+template <class F>
+static bool throws(F f) {
+  try {
+    f();
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
+}
+
+// Read-pattern front end: LUT defaults, validation, and that decode_read is
+// exactly decode() on LUT-mapped LLRs for arbitrary (asymmetric, erasure) LUTs.
+static void test_llr_lut(const QcCode& q) {
+  std::printf("LLR LUT front end: ");
+  CHECK(default_llr_lut(1, 4) == std::vector<int>({7, -7}));
+  CHECK(default_llr_lut(3, 4) == std::vector<int>({7, 5, 3, 1, -1, -3, -5, -7}));
+  CHECK(parse_llr_lut("3,-2,0") == std::vector<int>({3, -2, 0}));
+  FixedConfig bad;
+  bad.read_bits = 3;
+  bad.llr_lut = {7, -7};
+  CHECK(throws([&] { FixedDecoder d(q, bad); }));    // wrong size
+  bad.llr_lut = {8, 5, 3, 1, -1, -3, -5, -7};
+  CHECK(throws([&] { FixedDecoder d(q, bad); }));    // exceeds ch_bits=4
+  bad.read_bits = 5;
+  bad.llr_lut.clear();
+  CHECK(throws([&] { FixedDecoder d(q, bad); }));    // read_bits range
+
+  std::mt19937_64 rng(11);
+  Encoder enc(q);
+  ChannelConfig cc;
+  cc.kind = ChannelConfig::AWGN;
+  cc.read_bits = 3;
+  Channel ch(cc, 3.0, q.rate());
+  auto tx = to_tx(q, enc.encode(rand_bits(q.info_bits, rng)));
+  std::vector<uint8_t> rd(q.n_tx());
+  ch.transmit(tx.data(), q.n_tx(), rng, rd.data(), nullptr);
+  for (int i = 0; i < q.n_tx(); ++i) CHECK(rd[i] < 8);
+
+  FixedConfig cfg;
+  cfg.nh = 16;
+  cfg.read_bits = 3;
+  cfg.llr_lut = {6, 4, 2, 0, -1, -2, -5, -7};  // asymmetric, with an erasure level
+  FixedDecoder a(q, cfg), b(q, cfg);
+  std::vector<int8_t> llr(q.n_tx());
+  for (int i = 0; i < q.n_tx(); ++i) llr[i] = int8_t(cfg.llr_lut[rd[i]]);
+  std::vector<uint8_t> ha, hb;
+  auto ra = a.decode_read(rd.data(), ha);
+  auto rb = b.decode(llr.data(), hb);
+  CHECK(ra.layers == rb.layers && ra.converged == rb.converged && ha == hb);
+
+  // A device encoding that is a permutation of the levels (hard bit + 2 bits of
+  // weakness) decodes identically once the LUT is permuted the same way.
+  auto hbsb = [](int p) { return p < 4 ? p : 4 | (7 - p); };
+  std::vector<uint8_t> rd2(q.n_tx());
+  std::vector<int> lut2(8);
+  for (int p = 0; p < 8; ++p) lut2[hbsb(p)] = cfg.llr_lut[p];
+  for (int i = 0; i < q.n_tx(); ++i) rd2[i] = uint8_t(hbsb(rd[i]));
+  a.set_llr_lut(lut2);
+  std::vector<uint8_t> hc;
+  auto rc = a.decode_read(rd2.data(), hc);
+  CHECK(rc.layers == ra.layers && hc == ha);
+
+  std::vector<uint8_t> big(q.n_tx(), 8);
+  CHECK(throws([&] { a.decode_read(big.data(), hc); }));  // pattern out of range
+  std::printf("ok\n");
+}
+
+// 3-bit soft read with the channel-matched LUT corrects frames that a hard read
+// of the same channel (same noise) does not.
+static void test_soft_read(const QcCode& q, double ebn0, int frames) {
+  std::printf("3-bit soft vs hard read (AWGN %g dB): ", ebn0);
+  Encoder enc(q);
+  int ok_soft = 0, ok_hard = 0;
+  for (int k : {1, 3}) {
+    ChannelConfig cc;
+    cc.kind = ChannelConfig::AWGN;
+    cc.read_bits = k;
+    Channel ch(cc, ebn0, q.rate());
+    FixedConfig fc;
+    fc.nh = 16;
+    fc.read_bits = k;
+    fc.llr_lut = ch.matched_lut();
+    FixedDecoder dec(q, fc);
+    std::mt19937_64 rng(5);
+    for (int f = 0; f < frames; ++f) {
+      auto cw = enc.encode(rand_bits(q.info_bits, rng));
+      auto tx = to_tx(q, cw);
+      std::vector<uint8_t> rd(q.n_tx()), hard;
+      ch.transmit(tx.data(), q.n_tx(), rng, rd.data(), nullptr);
+      auto r = dec.decode_read(rd.data(), hard);
+      (k == 1 ? ok_hard : ok_soft) += r.converged && hard == cw;
+    }
+  }
+  CHECK(ok_soft == frames);
+  CHECK(ok_hard < ok_soft);
+  std::printf("ok (soft %d/%d, hard %d/%d)\n", ok_soft, frames, ok_hard, frames);
 }
 
 int main() {
@@ -174,6 +273,8 @@ int main() {
   test_nh_invariance(s, 0.01, 30);
   test_corrects(s, 0.004, 30, true);
   test_corrects(s, 0.004, 30, false);
+  test_llr_lut(s);
+  test_soft_read(s, SOFT_EBN0, 30);
 
   // Full-size default NAND code (16 KiB + 128 B in 18560 B).
   BuildParams p;

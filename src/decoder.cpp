@@ -20,6 +20,33 @@ std::vector<long> edge_offsets(const QcCode& q) {
 }
 }  // namespace
 
+std::vector<int> default_llr_lut(int read_bits, int ch_bits) {
+  if (read_bits < 1 || read_bits > 4) throw std::runtime_error("read_bits must be 1..4");
+  const int n = 1 << read_bits, m = (1 << (ch_bits - 1)) - 1;
+  std::vector<int> lut(n);
+  for (int p = 0; p < n; ++p) lut[p] = int(std::lround(double(m) * (n - 1 - 2 * p) / (n - 1)));
+  return lut;
+}
+
+std::vector<int> parse_llr_lut(const std::string& s) {
+  std::vector<int> v;
+  std::stringstream ss(s);
+  std::string tok;
+  while (std::getline(ss, tok, ',')) v.push_back(std::stoi(tok));
+  return v;
+}
+
+void check_llr_lut(int read_bits, int ch_bits, const std::vector<int>& lut) {
+  if (read_bits < 1 || read_bits > 4) throw std::runtime_error("read_bits must be 1..4");
+  const int m = (1 << (ch_bits - 1)) - 1;
+  if (lut.size() != size_t(1) << read_bits)
+    throw std::runtime_error("LLR LUT needs 2^read_bits = " + std::to_string(1 << read_bits) + " entries, got " +
+                             std::to_string(lut.size()));
+  for (int v : lut)
+    if (v > m || v < -m)
+      throw std::runtime_error("LLR LUT entry " + std::to_string(v) + " exceeds ch_bits range +/-" + std::to_string(m));
+}
+
 // ===========================================================================
 // FixedDecoder
 // ===========================================================================
@@ -49,6 +76,22 @@ FixedDecoder::FixedDecoder(const QcCode& code, const FixedConfig& cfg) : code_(c
   lidx_.assign(cfg.nh, 0);
   lsp_.assign(cfg.nh, 0);
   lpar_.assign(cfg.nh, 0);
+  in_llr_.assign(code.n_tx(), 0);
+  set_llr_lut(cfg.llr_lut.empty() ? default_llr_lut(cfg.read_bits, cfg.ch_bits) : cfg.llr_lut);
+}
+
+void FixedDecoder::set_llr_lut(const std::vector<int>& lut) {
+  check_llr_lut(cfg_.read_bits, cfg_.ch_bits, lut);
+  cfg_.llr_lut = lut;
+}
+
+DecodeResult FixedDecoder::decode_read(const uint8_t* pattern, std::vector<uint8_t>& hard) {
+  const unsigned n = 1u << cfg_.read_bits;
+  for (int i = 0; i < code_.n_tx(); ++i) {
+    if (pattern[i] >= n) throw std::runtime_error("read pattern exceeds read_bits");
+    in_llr_[i] = int8_t(cfg_.llr_lut[pattern[i]]);
+  }
+  return decode(in_llr_.data(), hard);
 }
 
 int FixedDecoder::adjust(int m) const {
@@ -281,7 +324,7 @@ std::string hw_report(const QcCode& q, const FixedConfig& cfg, double fclk_mhz, 
   const double rec_bits = double(rows) * (2 * magb + idxb + 1);
   const double sgn_bits = double(q.edges());
   const double fifo_bits = 2.0 * q.max_row_degree() * cfg.nh * cfg.app_bits;
-  const double in_bits = double(q.n_tx()) * cfg.ch_bits;
+  const double in_bits = double(q.n_tx()) * cfg.read_bits;
   auto kb = [](double b) { return b / 1024.0; };
   auto tput = [&](long cyc, double it) { return q.info_bits * fclk_mhz * 1e6 / (cyc * it) / 8e6; };  // MB/s
 
@@ -298,7 +341,8 @@ std::string hw_report(const QcCode& q, const FixedConfig& cfg, double fclk_mhz, 
      << " Kib\n"
      << "  C2V sign RAM              : " << q.edges() << " x 1b = " << kb(sgn_bits) << " Kib\n"
      << "  Q FIFO (double-buffered)  : " << kb(fifo_bits) << " Kib\n"
-     << "  input LLR buffer (opt.)   : " << kb(in_bits) << " Kib\n"
+     << "  input LLR LUT             : " << (1 << cfg.read_bits) << " x " << cfg.ch_bits << "b registers\n"
+     << "  input read buffer (opt.)  : " << kb(in_bits) << " Kib (" << cfg.read_bits << " b/bit)\n"
      << "  total storage             : " << kb(app_bits + rec_bits + sgn_bits + fifo_bits) << " Kib (+"
      << kb(in_bits) << " input buffer)\n"
      << "  cycles / iteration        : " << cyc_ideal << " (fully overlapped)  .. " << cyc_drain

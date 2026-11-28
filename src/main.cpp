@@ -46,15 +46,19 @@ fixed-point decoder options
   --offset N           use offset min-sum with offset N instead of --norm
   --iters N            max iterations                           [20]
   --no-et              disable early termination
+  --read-bits N        read-pattern bits: 1 = hard, 3 = soft     [1 bsc / 3 awgn]
+  --llr-lut a,b,...    LLR per read pattern (2^read-bits values, pattern 0 =
+                       strongest '0'); sim default: channel-matched LUT per
+                       point, info default: linear +max..-max
 
 sim options
   --decoder fixed|float                                         [fixed]
   --alpha A / --beta B float decoder normalisation / offset     [0.8 / 0]
   --channel bsc|awgn                                            [bsc]
   --points a,b,c       RBER values (bsc) or Eb/N0 dB (awgn)     [0.004,0.005,0.006]
-  --soft-bits N        awgn read resolution, 0 = unquantised    [3]
+                       (awgn --read-bits 0 = unquantised, float decoder only)
   --step S             awgn soft threshold spacing / sigma      [0.5]
-  --hard-llr N         bsc integer LLR magnitude                [2^(ch-1)-1]
+  --hard-llr N         bsc matched-LUT magnitude                [2^(ch-1)-1]
   --frames N           max frames per point                     [500]
   --errors N           stop point after N frame errors          [20]
   --threads N                                                   [hw]
@@ -130,6 +134,9 @@ FixedConfig get_fixed(const Args& a) {
   }
   c.max_iter = int(a.num("iters", 20));
   c.early_term = !a.has("no-et");
+  const bool awgn = a.str("channel", "bsc") == "awgn";
+  c.read_bits = int(a.num("read-bits", a.num("soft-bits", awgn ? 3 : 1)));
+  if (a.has("llr-lut")) c.llr_lut = parse_llr_lut(a.str("llr-lut", ""));
   return c;
 }
 
@@ -150,6 +157,11 @@ int cmd_info(const Args& a) {
   std::cout << "  girth / short cycles : zero-weight base 4-cycles " << cs.cycles4 << ", 6-cycles " << cs.cycles6
             << "  (x" << q.z << " in the lifted graph; " << s << " s)\n";
   FixedConfig f = get_fixed(a);
+  if (f.llr_lut.empty()) f.llr_lut = default_llr_lut(f.read_bits, f.ch_bits);
+  check_llr_lut(f.read_bits, f.ch_bits, f.llr_lut);
+  std::cout << "  input LLR LUT        : " << f.read_bits << "-bit read [";
+  for (size_t i = 0; i < f.llr_lut.size(); ++i) std::cout << (i ? "," : "") << f.llr_lut[i];
+  std::cout << "]\n";
   std::cout << hw_report(q, f, a.real("fclk", 250), a.real("avg-iter", 3.0));
   return 0;
 }
@@ -169,7 +181,7 @@ int cmd_build(const Args& a) {
 int cmd_sim(const Args& a) {
   QcCode q = get_code(a);
   std::cout << q.summary();
-  const FixedConfig fcfg = get_fixed(a);
+  FixedConfig fcfg = get_fixed(a);
   FloatConfig flcfg;
   flcfg.alpha = a.real("alpha", 0.8);
   flcfg.beta = a.real("beta", 0.0);
@@ -181,7 +193,7 @@ int cmd_sim(const Args& a) {
   cc.kind = a.str("channel", "bsc") == "awgn" ? ChannelConfig::AWGN : ChannelConfig::BSC;
   cc.ch_bits = fcfg.ch_bits;
   cc.hard_llr = int(a.num("hard-llr", 0));
-  cc.soft_bits = int(a.num("soft-bits", 3));
+  cc.read_bits = fcfg.read_bits;
   cc.step_sigma = a.real("step", 0.5);
   cc.llr_scale = a.real("llr-scale", 0.0);
 
@@ -191,6 +203,9 @@ int cmd_sim(const Args& a) {
   const int nthreads = int(a.num("threads", std::max(1u, std::thread::hardware_concurrency())));
   const uint64_t sim_seed = uint64_t(a.num("sim-seed", 12345));
 
+  const bool fixed_lut = !fcfg.llr_lut.empty();
+  if (!use_float && cc.read_bits == 0) throw std::runtime_error("fixed decoder needs --read-bits >= 1");
+  if (!use_float && fixed_lut) check_llr_lut(fcfg.read_bits, fcfg.ch_bits, fcfg.llr_lut);
   if (use_float) {
     std::cout << "decoder: float layered min-sum, " << (flcfg.beta > 0 ? "offset beta=" : "normalised alpha=")
               << (flcfg.beta > 0 ? flcfg.beta : flcfg.alpha) << ", max_iter " << flcfg.max_iter << "\n";
@@ -199,13 +214,22 @@ int cmd_sim(const Args& a) {
               << fcfg.c2v_bits << " "
               << (fcfg.norm_num ? "norm " + std::to_string(fcfg.norm_num) + "/2^" + std::to_string(fcfg.norm_shift)
                                 : "offset " + std::to_string(fcfg.offset))
-              << ", max_iter " << fcfg.max_iter << "\n";
+              << ", max_iter " << fcfg.max_iter << ", " << fcfg.read_bits << "-bit read, LUT ";
+    if (fixed_lut) {
+      std::cout << "[";
+      for (size_t i = 0; i < fcfg.llr_lut.size(); ++i) std::cout << (i ? "," : "") << fcfg.llr_lut[i];
+      std::cout << "] (fixed)\n";
+    } else {
+      std::cout << "channel-matched per point\n";
+    }
   }
   std::printf("%-10s %8s %6s %10s %10s %8s %6s %6s  %s\n", "point", "frames", "fe", "FER", "BER(info)", "avg_it",
               "undet", "fail", "channel");
 
   for (double pt : points) {
     Channel ch(cc, pt, q.rate());
+    FixedConfig pcfg = fcfg;
+    if (!use_float && !fixed_lut) pcfg.llr_lut = ch.matched_lut();
     std::atomic<long> next{0}, frames{0}, fe{0}, bit_err{0}, undet{0}, nfail{0}, layers{0};
     std::atomic<bool> stop{false};
     auto worker = [&]() {
@@ -213,9 +237,9 @@ int cmd_sim(const Args& a) {
       std::unique_ptr<FixedDecoder> fdec;
       std::unique_ptr<FloatDecoder> fldec;
       if (use_float) fldec = std::make_unique<FloatDecoder>(q, flcfg);
-      else fdec = std::make_unique<FixedDecoder>(q, fcfg);
+      else fdec = std::make_unique<FixedDecoder>(q, pcfg);
       std::vector<uint8_t> info(q.info_bits), hard;
-      std::vector<int8_t> lq(q.n_tx());
+      std::vector<uint8_t> rd(q.n_tx());
       std::vector<double> ld(q.n_tx());
       while (!stop) {
         const long f = next++;
@@ -229,8 +253,8 @@ int cmd_sim(const Args& a) {
           ch.transmit(tx.data(), q.n_tx(), rng, nullptr, ld.data());
           r = fldec->decode(ld.data(), hard);
         } else {
-          ch.transmit(tx.data(), q.n_tx(), rng, lq.data(), nullptr);
-          r = fdec->decode(lq.data(), hard);
+          ch.transmit(tx.data(), q.n_tx(), rng, rd.data(), nullptr);
+          r = fdec->decode_read(rd.data(), hard);
         }
         long be = 0;
         for (int i = 0; i < q.info_bits; ++i) be += hard[i] != info[i];

@@ -3,6 +3,11 @@
 // FixedDecoder is the bit-accurate reference for the RTL. It models the
 // partially-parallel architecture literally:
 //
+//  * Input front end: each codeword bit arrives as a read pattern of read_bits
+//    bits (1 = hard read, 3 = 3-bit soft read; see channel.hpp for the level
+//    convention). LLR = llr_lut[pattern], a 2^read_bits-entry table of signed
+//    ch_bits values that is run-time configurable (CSRs in the RTL). Entries
+//    may be asymmetric or zero (erasure); |entry| <= 2^(ch_bits-1)-1.
 //  * Nh check-node lanes (CNUs), each processing one edge per clock
 //    (edge-serial / "block-serial" min-sum). Nh must divide z; G = z / Nh.
 //  * APP memory: Nh banks, each nb*G words of app_bits. Bit j of block column c
@@ -45,7 +50,18 @@ struct FixedConfig {
   int offset = 1;       // used when norm_num == 0: offset min-sum m' = max(m - offset, 0)
   int max_iter = 20;
   bool early_term = true;
+  int read_bits = 1;            // read-pattern width: 1 = hard read, 3 = 3-bit soft read (1..4)
+  std::vector<int> llr_lut;     // LLR per read pattern, 2^read_bits entries; empty => default_llr_lut()
 };
+
+// Default LUT: linear and symmetric over the 2^read_bits levels, from +max
+// (pattern 0, strong '0') to -max (strong '1'). Hard read: {+max, -max};
+// 3-bit read with ch_bits 4: {7,5,3,1,-1,-3,-5,-7}.
+std::vector<int> default_llr_lut(int read_bits, int ch_bits);
+// Parse "a,b,c,..." into a LUT (no range checking; see check_llr_lut).
+std::vector<int> parse_llr_lut(const std::string& s);
+// Throws unless lut has 2^read_bits entries, each within +/-(2^(ch_bits-1)-1).
+void check_llr_lut(int read_bits, int ch_bits, const std::vector<int>& lut);
 
 struct DecodeResult {
   bool converged = false;  // early-termination criterion met
@@ -55,9 +71,13 @@ struct DecodeResult {
 class FixedDecoder {
  public:
   FixedDecoder(const QcCode& code, const FixedConfig& cfg);
-  // llr: n_tx() channel LLRs already quantised to ch_bits.
-  // hard: resized to n_full() hard decisions.
+  // pattern: n_tx() read patterns (each < 2^read_bits), mapped through llr_lut.
+  // This is the RTL input interface. hard: resized to n_full() hard decisions.
+  DecodeResult decode_read(const uint8_t* pattern, std::vector<uint8_t>& hard);
+  // llr: n_tx() channel LLRs already quantised to ch_bits (bypasses the LUT).
   DecodeResult decode(const int8_t* llr, std::vector<uint8_t>& hard);
+  // Replace the LUT at run time (validated like the constructor's).
+  void set_llr_lut(const std::vector<int>& lut);
   const FixedConfig& config() const { return cfg_; }
 
  private:
@@ -73,6 +93,7 @@ class FixedDecoder {
   std::vector<uint16_t> idx_;                // per row
   std::vector<uint8_t> sign_;                // per edge: [(edge_off[l]+e)*z + i]
   std::vector<long> edge_off_;
+  std::vector<int8_t> in_llr_;               // LUT output for decode_read
   std::vector<int16_t> q_;                   // Q FIFO [e][lane]
   std::vector<uint8_t> hd_;                  // APP sign at read [e][lane]
   std::vector<int> lm1_, lm2_, lidx_;        // lane running state
