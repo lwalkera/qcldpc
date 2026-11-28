@@ -39,7 +39,7 @@ code options (used when --code is not given)
   --no-min6            only avoid 4-cycles (faster build)
 
 fixed-point decoder options
-  --nh N               parallel CN lanes, must divide z         [32]
+  --nh N               parallel CN lanes, must divide z         [64]
   --ch-bits N          channel LLR bits                         [4]
   --app-bits N         APP bits                                 [8]
   --c2v-bits N         C2V bits incl. sign                      [6]
@@ -119,7 +119,7 @@ QcCode get_code(const Args& a) {
 
 FixedConfig get_fixed(const Args& a) {
   FixedConfig c;
-  c.nh = int(a.num("nh", 32));
+  c.nh = int(a.num("nh", 64));
   c.ch_bits = int(a.num("ch-bits", 4));
   c.app_bits = int(a.num("app-bits", 8));
   c.c2v_bits = int(a.num("c2v-bits", 6));

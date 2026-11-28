@@ -114,8 +114,35 @@ For the earlier 18 560 B page code (rate 0.89, 2 048 B parity): 0/120 at 0.008
 and 1/120 at 0.0085. There, offset-1 min-sum gave 1/200 at 0.008 and 20/83 at
 0.0085, which is why normalised 3/4 is the default.
 
-`qcldpc info --nh 32`: about 1.9 Mib of block RAM plus 32 lanes, and
-17.4 k cycles/iteration, or roughly 79 MB/s at 250 MHz and 3 iterations.
+## Throughput target: 400 Mbit/s (USB 2)
+
+400 Mbit/s of user data is 50 MB/s, or one 16 KiB page every 327.7 µs. One
+iteration takes 2183·G cycles if layers fully overlap. If the pipeline drains
+after every layer, it takes 2183·G + 2183 + 57·8 cycles (pipeline latency 8).
+The table gives the largest **average** iterations per page that still sustain
+400 Mbit/s (overlapped / drained):
+
+| fclk | Nh = 32 | Nh = 64 | Nh = 128 |
+|---|---|---|---|
+| 150 MHz | 2.8 / 2.4 | 5.6 / 4.3 | 11.3 / 7.0 |
+| 200 MHz | 3.8 / 3.3 | **7.5 / 5.8** | 15.0 / 9.4 |
+| 250 MHz | 4.7 / 4.1 | 9.4 / 7.2 | 18.8 / 11.7 |
+
+Measured average iterations, hard read, max 20 (these include the roughly one
+extra sweep that early termination needs to confirm convergence):
+
+| raw BER | 0.0005 | 0.001 | 0.002 | 0.003 | 0.004 | 0.005 | 0.006 | 0.007 |
+|---|---|---|---|---|---|---|---|---|
+| avg it | 2.4 | 2.7 | 3.2 | 3.7 | 4.4 | 5.1 | 6.5 | 8.7 |
+
+**Default is Nh = 64.** At 200 MHz with layer overlap, it sustains 400 Mbit/s
+up to about RBER 0.0065. Without overlap, it does so up to about 0.0055.
+Storage is about the same as at Nh = 32: 64 APP banks of 2296 × 8 b, one BRAM36
+each. The cost is lanes and two 64 × 8 b, 6-stage rotators. Pages that hit
+max iterations, or need a soft re-read, need an input queue to absorb them,
+because a 20-iteration page takes about 2.7× the per-page budget. Making layer
+overlap hazard-free (next step 1) is worth about 30% here.
+
 
 ## Layout
 
@@ -128,7 +155,7 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
 
 ## Next steps
 
-1. Pipeline-hazard model: pick group/edge order per layer so layer ℓ+1 never
+1. Pipeline-hazard model (about 30% of throughput at the 400 Mbit/s target): pick group/edge order per layer so layer ℓ+1 never
    reads a word that layer ℓ is still writing. Then report exact cycle counts.
 2. Error-floor work: trapping-set-aware construction, longer runs or
    importance sampling, a bit-flipping first pass for low-RBER pages.

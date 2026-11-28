@@ -41,7 +41,7 @@
 namespace qcldpc {
 
 struct FixedConfig {
-  int nh = 32;          // parallel CN lanes; must divide z
+  int nh = 64;          // parallel CN lanes; must divide z (64: 400 Mbit/s target, see README)
   int ch_bits = 4;      // channel LLR width (signed, symmetric)
   int app_bits = 8;     // APP / Q width
   int c2v_bits = 6;     // C2V width incl. sign (magnitude <= 2^(c2v_bits-1)-1)
