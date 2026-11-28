@@ -154,6 +154,7 @@ DecodeResult FixedDecoder::decode(const int8_t* llr, std::vector<uint8_t>& hard)
       }
     }
   }
+  if (!res.converged && cfg_.chain_fix) res.converged = chain_fix(res);
   hard.resize(q.n_full());
   for (int c = 0; c < q.nb; ++c)
     for (int j = 0; j < z; ++j)
@@ -196,10 +197,86 @@ bool FixedDecoder::layer_satisfied(int l) const {
   return true;
 }
 
+bool FixedDecoder::chain_fix(DecodeResult& res) {
+  const QcCode& q = code_;
+  const int z = q.z, nh = cfg_.nh;
+  auto at = [&](int c, int j) -> int16_t& { return app_[(size_t(c) * G_ + (j % G_)) * nh + size_t(j / G_)]; };
+  // Sweep 1: unsatisfied rows.
+  res.post_sweeps += 1;
+  std::vector<std::pair<int, int>> unsat;  // (layer, row offset)
+  for (int l = 0; l < q.mb; ++l)
+    for (int i = 0; i < z; ++i) {
+      uint8_t par = 0;
+      for (const Edge& e : q.layers[l]) par ^= uint8_t(at(e.col, (i + e.shift) % z) < 0);
+      if (par) {
+        if (int(unsat.size()) >= cfg_.chain_fix_max_unsat) return false;
+        unsat.push_back({l, i});
+      }
+    }
+  if (unsat.empty()) return false;  // nothing to fix (not converged only by iteration limit)
+  // Column kb (weight 3, rows 0 / x_row / mb-1 with shifts s) also belongs to
+  // the parity part: a residual may include one of its bits. Candidates: no
+  // kb bit, or the kb bit u = (i + s) mod z implied by an unsatisfied row in
+  // one of its layers.
+  const auto& kbe = col_edges_[q.kb];
+  std::vector<int> cand = {-1};
+  for (const auto& r : unsat)
+    for (const auto& le : kbe)
+      if (le.first == r.first) {
+        const int u = (r.second + le.second) % z;
+        if (std::find(cand.begin(), cand.end(), u) == cand.end()) cand.push_back(u);
+      }
+  for (int u : cand) {
+    // Rows still to explain after flipping kb bit u: toggle its rows.
+    std::vector<std::vector<int>> by_off(z);  // offset -> layers, ascending
+    std::vector<std::pair<int, int>> rows = unsat;
+    if (u >= 0)
+      for (const auto& le : kbe) {
+        const std::pair<int, int> r = {le.first, (u - le.second + z) % z};
+        auto it = std::find(rows.begin(), rows.end(), r);
+        if (it != rows.end()) rows.erase(it);
+        else rows.push_back(r);
+      }
+    for (const auto& r : rows) by_off[r.second].push_back(r.first);
+    bool even = true;
+    for (auto& v : by_off) {
+      std::sort(v.begin(), v.end());
+      even = even && !(v.size() & 1);
+    }
+    if (!even) continue;
+    // Flip: kb bit u, and the chain segment between each pair of rows a < b
+    // at offset t (parity columns kb+a+1 .. kb+b; column kb+j has rows j-1, j).
+    std::vector<std::pair<int, int>> flipped;
+    if (u >= 0) flipped.push_back({q.kb, u});
+    for (int t = 0; t < z; ++t)
+      for (size_t k = 0; k + 1 < by_off[t].size(); k += 2)
+        for (int j = by_off[t][k] + 1; j <= by_off[t][k + 1]; ++j) flipped.push_back({q.kb + j, t});
+    // Flip the hard decision: v -> -v, and 0 (hard 0) -> -1 (hard 1).
+    std::vector<int16_t> old;
+    for (const auto& f : flipped) {
+      int16_t& v = at(f.first, f.second);
+      old.push_back(v);
+      v = int16_t(v == 0 ? -1 : -v);
+    }
+    // Sweep 2: accept only a codeword.
+    res.post_sweeps += 1;
+    bool ok = true;
+    for (int l = 0; l < q.mb && ok; ++l) ok = layer_satisfied(l);
+    if (ok) {
+      res.chain_fix = 1;
+      if (obs_)
+        for (const auto& f : flipped) obs_->post_flip(f.first * G_ + f.second % G_, f.second / G_);
+      return true;
+    }
+    for (size_t i = 0; i < flipped.size(); ++i) at(flipped[i].first, flipped[i].second) = old[i];  // undo
+  }
+  return false;
+}
+
 long DecodeResult::cycles(const QcCode& q, int nh, int latency) const {
   const int G = q.z / nh;
   const long per_layer = q.edges() / q.z * G / q.mb;  // average dc * G (exact enough for costing)
-  return long(layers + check_layers) * per_layer + long(checks) * (q.max_row_degree() + latency);
+  return long(layers + check_layers + post_sweeps * q.mb) * per_layer + long(checks) * (q.max_row_degree() + latency);
 }
 
 bool FixedDecoder::et_after_layer(int l, bool clean, DecodeResult& res) {

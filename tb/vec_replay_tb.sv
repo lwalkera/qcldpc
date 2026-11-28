@@ -31,6 +31,9 @@ module vec_replay_tb;
   localparam int WADDR = vectors_pkg::W_ADDR;
   localparam int WAW   = vectors_pkg::W_APP_WORD;
   localparam int MAXW  = vectors_pkg::MAX_ITER * NCIRC * G;  // max app_wr.mem lines
+  localparam int WBANK = vectors_pkg::W_BANK;
+  localparam int WPW   = vectors_pkg::W_POST_WORD;
+  localparam int MAXP  = 4096;                                // max post.mem lines
 
   logic [WS-1:0]            sched  [NCIRC];
   logic [WG-1:0]            gstart [MB];
@@ -40,6 +43,7 @@ module vec_replay_tb;
   logic [7:0]               hardm  [INFO_BITS / 8];
   logic [7:0]               infom  [INFO_BITS / 8];
   logic signed [WAPP-1:0]   app    [NFULL];
+  logic [WPW-1:0]           pflip  [MAXP];
   int                       lfirst [MB + 1];     // first schedule entry of each layer
 
   string dir, vdir;
@@ -71,7 +75,7 @@ module vec_replay_tb;
   endfunction
 
   initial begin
-    int layers, n_writes, exp_errors, converged;
+    int layers, n_writes, exp_errors, converged, n_post;
     int li, errors, bad_addr, bad_hard;
     if (!$value$plusargs("dir=%s", dir)) $fatal(1, "missing +dir=");
     if (!$value$plusargs("vec=%d", vec)) vec = 0;
@@ -87,6 +91,9 @@ module vec_replay_tb;
     n_writes   = expect_param({vdir, "/expect.svh"}, "VEC_APP_WRITES");
     exp_errors = expect_param({vdir, "/expect.svh"}, "VEC_INFO_BIT_ERRORS");
     converged  = expect_param({vdir, "/expect.svh"}, "VEC_CONVERGED");
+    n_post     = expect_param({vdir, "/expect.svh"}, "VEC_POST_FLIPS");
+    if (n_post > MAXP) $fatal(1, "post.mem has %0d lines, more than MAXP=%0d", n_post, MAXP);
+    if (n_post > 0) $readmemh($sformatf("%s/post.mem", vdir), pflip, 0, n_post - 1);
     if (n_writes > MAXW) $fatal(1, "app_wr.mem has %0d lines, more than MAXW=%0d", n_writes, MAXW);
     $readmemh($sformatf("%s/app_wr.mem", vdir), aw, 0, n_writes - 1);
 
@@ -135,6 +142,15 @@ module vec_replay_tb;
           li++;
         end
       end
+    end
+
+    // Parity-chain post-processing: flip the listed APP signs.
+    for (int i = 0; i < n_post; i++) begin
+      int b, addr, p;
+      b    = int'(pflip[i][0 +: WBANK]);
+      addr = int'(pflip[i][WBANK +: WADDR]);
+      p    = (addr / G) * Z + b * G + addr % G;
+      app[p] = app[p] == 0 ? -1 : -app[p];
     end
 
     // Final hard decisions vs hard.mem, and info bit errors vs expect.svh.

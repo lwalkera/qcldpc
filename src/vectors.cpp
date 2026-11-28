@@ -61,15 +61,15 @@ void write_bytes(const std::string& path, const uint8_t* bits, long nbits) {
 }
 
 struct Widths {
-  int addr, app, magb, idx, rec, app_word, c2v_word;
+  int addr, bank, app, magb, idx, rec, app_word, c2v_word;
 };
 
 class Recorder : public DecodeObserver {
  public:
   Recorder(const std::string& dir, int mb, const FixedConfig& c, const Widths& w, int trace_layers)
       : nh_(c.nh), mb_(mb), w_(w), limit_(trace_layers), app_(dir + "/app_wr.mem"), c2v_(dir + "/c2v_wr.mem"),
-        lay_(dir + "/layer.mem"), et_(dir + "/et_check.mem"), aw_(w.app_word), cw_(w.c2v_word),
-        ew_(16 + 2 * mb) {}
+        lay_(dir + "/layer.mem"), et_(dir + "/et_check.mem"), post_(dir + "/post.mem"), aw_(w.app_word),
+        cw_(w.c2v_word), ew_(16 + 2 * mb), pw_(w.bank + w.addr) {}
   void app_write(int, int, int, int addr, const int16_t* bank) override {
     if (!on()) return;
     aw_.clear();
@@ -107,15 +107,22 @@ class Recorder : public DecodeObserver {
     ew_.write(et_);
     ++et_lines;
   }
-  long app_lines = 0, c2v_lines = 0, layers = 0, et_lines = 0;
+  void post_flip(int addr, int bank) override {
+    pw_.clear();
+    pw_.push(bank, w_.bank);
+    pw_.push(addr, w_.addr);
+    pw_.write(post_);
+    ++post_lines;
+  }
+  long app_lines = 0, c2v_lines = 0, layers = 0, et_lines = 0, post_lines = 0;
 
  private:
   bool on() const { return limit_ <= 0 || layers < limit_; }
   int nh_, mb_;
   Widths w_;
   long limit_;
-  std::ofstream app_, c2v_, lay_, et_;
-  Word aw_, cw_, ew_;
+  std::ofstream app_, c2v_, lay_, et_, post_;
+  Word aw_, cw_, ew_, pw_;
 };
 
 const char* kFormat = R"(qcldpc test vectors
@@ -161,11 +168,17 @@ vecNNN/et_check.mem one line per read-only check pass (flags+check), W_ET_WORD
                     after_layers processed layers; bit l of checked / passed
                     marks layer l checked / satisfied. Always complete (not
                     limited by --trace-iters).
+vecNNN/post.mem     parity-chain post-processing (CHAIN_FIX): one line per APP
+                    sign flipped after a failed decode was rescued, W_POST_WORD
+                    bits = { bank (W_BANK), addr (W_ADDR) } LSB-first. Apply
+                    after all app_wr.mem writes: value v -> -v, and 0 -> -1
+                    (the hard decision flips). Empty unless
+                    VEC_CHAIN_FIX.
 vecNNN/hard.mem     decoded info bytes (APP sign at the end), same bit order
                     as info.mem.
 vecNNN/expect.svh   VEC_* localparams: CONVERGED, LAYERS processed,
                     TRACE_LAYERS dumped, APP_WRITES / C2V_WRITES /
-                    ET_CHECKS lines,
+                    ET_CHECKS / POST_FLIPS lines, CHAIN_FIX (rescued),
                     RAW_ERRORS in the hard-read bits, INFO_BIT_ERRORS after
                     decoding.
 
@@ -188,6 +201,7 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
   const int G = q.z / dc.nh;
   Widths w;
   w.addr = clog2(long(q.nb) * G);
+  w.bank = std::max(1, clog2(dc.nh));
   w.app = dc.app_bits;
   w.magb = dc.c2v_bits - 1;
   w.idx = clog2(q.max_row_degree());
@@ -226,6 +240,9 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
       << "  localparam int W_APP       = " << w.app << ";\n"
       << "  localparam int APP_MAX     = " << (1 << (w.app - 1)) - 1 << ";\n"
       << "  localparam int W_ADDR      = " << w.addr << ";\n"
+      << "  localparam int W_BANK      = " << w.bank << ";\n"
+      << "  localparam bit CHAIN_FIX   = 1'b" << (dc.chain_fix ? 1 : 0) << ";\n"
+      << "  localparam int W_POST_WORD = " << w.bank + w.addr << ";\n"
       << "  localparam int W_MAG       = " << w.magb << ";\n"
       << "  localparam int W_IDX       = " << w.idx << ";\n"
       << "  localparam int W_C2V_REC   = " << w.rec << ";\n"
@@ -270,6 +287,15 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
       if (ch) ch->transmit(tx.data(), q.n_tx(), rng, rd.data(), nullptr);
       else
         for (int i = 0; i < q.n_tx(); ++i) rd[i] = uint8_t(tx[i] ? nlev - 1 : 0);
+      if (vc.plant_chain > 0) {  // parity chain kb+j .. kb+j+k-1 at one offset, read as strongly wrong
+        const int k = std::min(vc.plant_chain, q.mb - 1);
+        const int start = 1 + int(rng() % uint64_t(q.mb - 1 - k + 1));
+        const int off = int(rng() % uint64_t(q.z));
+        for (int i = 0; i < k; ++i) {
+          const int t = q.full_to_tx((q.kb + start + i) * q.z + off);
+          rd[t] = uint8_t(tx[t] ? 0 : nlev - 1);
+        }
+      }
 
       long raw = 0;
       {
@@ -286,13 +312,14 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
 
       DecodeResult r;
       std::vector<uint8_t> hard;
-      long app_lines, c2v_lines, tlayers, et_lines;
+      long app_lines, c2v_lines, tlayers, et_lines, post_lines;
       {
         Recorder rec(vd, q.mb, dc, w, vc.trace_iters > 0 ? vc.trace_iters * q.mb : 0);
         dec.set_observer(&rec);
         r = dec.decode_read(rd.data(), hard);
         dec.set_observer(nullptr);
         app_lines = rec.app_lines, c2v_lines = rec.c2v_lines, tlayers = rec.layers, et_lines = rec.et_lines;
+        post_lines = rec.post_lines;
       }
       write_bytes(vd + "/hard.mem", hard.data(), q.info_bits);
       long be = 0;
@@ -311,6 +338,8 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
           << "localparam int VEC_APP_WRITES      = " << app_lines << ";\n"
           << "localparam int VEC_C2V_WRITES      = " << c2v_lines << ";\n"
           << "localparam int VEC_ET_CHECKS       = " << et_lines << ";\n"
+          << "localparam bit VEC_CHAIN_FIX       = 1'b" << r.chain_fix << ";\n"
+          << "localparam int VEC_POST_FLIPS      = " << post_lines << ";\n"
           << "localparam int VEC_RAW_ERRORS      = " << raw << ";\n"
           << "localparam int VEC_INFO_BIT_ERRORS = " << be << ";\n";
       }

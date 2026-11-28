@@ -71,10 +71,13 @@ struct FixedConfig {
   int norm_num = 3;     // if > 0: normalised min-sum m' = (m * norm_num) >> norm_shift
   int norm_shift = 2;   //   default 3/4  (m - (m >> 2) in hardware)
   int offset = 1;       // used when norm_num == 0: offset min-sum m' = max(m - offset, 0)
-  int max_iter = 20;
+  int max_iter = 30;           // 30: see README "Error floor" (20 -> 30 cuts FER at RBER 0.007 about 5x)
   bool early_term = true;
   EtMode et_mode = EtMode::FlagsCheck;
   int et_check_max = 4;         // FlagsCheck trigger: max unverified layers
+  // Parity-chain post-processing after a failed decode (see chain_fix()).
+  bool chain_fix = true;
+  int chain_fix_max_unsat = 16; // give up if more checks are unsatisfied
   int read_bits = 1;            // read-pattern width: 1 = hard read, 3 = 3-bit soft read (1..4)
   std::vector<int> llr_lut;     // LLR per read pattern, 2^read_bits entries; empty => default_llr_lut()
   Schedule schedule;            // edge / group order (schedule.hpp); empty => natural order
@@ -94,8 +97,11 @@ struct DecodeResult {
   int layers = 0;          // layers processed (iterations = layers / mb)
   int check_layers = 0;    // FlagsCheck: read-only layer checks
   int checks = 0;          // FlagsCheck: check passes (each costs one pipeline drain)
-  // Read-port cycles: processed + checked layers (dc * G each) plus a drain of
-  // (max_row_degree + latency) per check pass. Assumes a stall-free schedule.
+  int chain_fix = 0;       // 1: failed decode rescued by parity-chain post-processing
+  int post_sweeps = 0;     // read-only syndrome sweeps spent in post-processing
+  // Read-port cycles: processed + checked layers (dc * G each), post-processing
+  // sweeps (mb layers each), plus a drain of (max_row_degree + latency) per
+  // check pass. Assumes a stall-free schedule.
   long cycles(const QcCode& code, int nh, int latency = 8) const;
 };
 
@@ -114,6 +120,9 @@ class DecodeObserver {
   // FlagsCheck: a read-only check pass after `after_layers` processed layers.
   virtual void et_check(int /*after_layers*/, const std::vector<int>& /*checked*/,
                         const std::vector<char>& /*passed*/) {}
+  // Accepted parity-chain post-processing: the APP sign of bank `bank` at
+  // bank address `addr` was flipped (v -> -v, and 0 -> -1). Called after decoding.
+  virtual void post_flip(int /*addr*/, int /*bank*/) {}
 };
 
 class FixedDecoder {
@@ -129,12 +138,30 @@ class FixedDecoder {
   // Observer for the next decodes (nullptr = none). Not owned.
   void set_observer(DecodeObserver* obs) { obs_ = obs; }
   const FixedConfig& config() const { return cfg_; }
+  // APP value of codeword bit p (block column p / z, offset p % z) after the last decode.
+  int app_value(int p) const {
+    const int c = p / code_.z, j = p % code_.z;
+    return app_[(size_t(c) * G_ + (j % G_)) * cfg_.nh + size_t(j / G_)];
+  }
 
  private:
   bool process_layer(int l);
   void et_init();
   bool et_after_layer(int l, bool clean, DecodeResult& res);  // true => converged
   bool layer_satisfied(int l) const;         // read-only parity check of layer l
+  // Parity-chain post-processing. Dual-diagonal parity columns kb+1..kb+mb-1
+  // (weight 2, shift 0) form chains; a run of wrong chain bits at offset t
+  // between rows a and b leaves exactly rows (a, t) and (b, t) unsatisfied,
+  // and min-sum cannot clear it (an absorbing set). After a failed decode:
+  // compute the syndrome (one read-only sweep); give up if more than
+  // chain_fix_max_unsat rows are unsatisfied. Try, in turn, no flip and each
+  // bit of the weight-3 parity column kb implied by an unsatisfied row: after
+  // toggling that bit's rows, every offset must hold an even number of
+  // unsatisfied rows; pair them in row order and flip the chain bits between
+  // each pair (APP v -> -v, 0 -> -1). Accept only if the syndrome is then zero (one
+  // verification sweep per attempt). Exact: success => codeword. Info bits are
+  // never flipped.
+  bool chain_fix(DecodeResult& res);
   int sat_app(int v) const { return v > app_max_ ? app_max_ : (v < -app_max_ ? -app_max_ : v); }
   int adjust(int m) const;
 
@@ -181,7 +208,7 @@ class FixedDecoder {
 struct FloatConfig {
   double alpha = 0.8;   // normalised min-sum factor (used when beta == 0)
   double beta = 0.0;    // offset min-sum offset (used when > 0)
-  int max_iter = 20;
+  int max_iter = 30;
   bool early_term = true;
 };
 

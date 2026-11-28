@@ -23,7 +23,8 @@ add_library(qcldpc_core
   src/channel.cpp
   src/schedule.cpp
   src/vectors.cpp
-  src/fpga.cpp)
+  src/fpga.cpp
+  src/floor.cpp)
 target_include_directories(qcldpc_core PUBLIC include)
 
 add_executable(qcldpc src/main.cpp)

@@ -16,6 +16,7 @@
 #include "qcldpc/code.hpp"
 #include "qcldpc/decoder.hpp"
 #include "qcldpc/encoder.hpp"
+#include "qcldpc/floor.hpp"
 #include "qcldpc/fpga.hpp"
 #include "qcldpc/schedule.hpp"
 #include "qcldpc/vectors.hpp"
@@ -32,6 +33,13 @@ commands
   sched   pipeline-hazard model: natural vs optimised schedule for --nh
           (--export DIR writes the schedule ROMs)
   sim     Monte-Carlo FER/BER simulation
+  tsearch trapping-set search: grow small error clusters shaped like trapping
+          sets and check the decoder clears each on its own
+          (--min-size --max-size --trials --ts-seed; see floor.hpp)
+  chains  importance sampling of dual-diagonal parity-chain trapping sets
+          (--points --k-min --k-max --frames; see floor.hpp)
+  replay  re-run one sim frame (--point P --frame F [--sim-seed S]) and show
+          the residual errors, unsatisfied checks and per-iteration trajectory
   vectors testbench vectors (--out DIR); see FORMAT.txt written there
 
 code options (used when --code is not given)
@@ -53,11 +61,12 @@ fixed-point decoder options
   --c2v-bits N         C2V bits incl. sign                      [6]
   --norm N/S           normalised min-sum m*N>>S                [3/2 = 0.75]
   --offset N           use offset min-sum with offset N instead of --norm
-  --iters N            max iterations                           [20]
+  --iters N            max iterations                           [30]
   --no-et              disable early termination
   --et RULE            early termination: sweep | flags | flags+check |
                        syndrome (oracle, not for hardware) [flags+check]
   --et-check-max K     flags+check: check when <= K layers unverified [4]
+  --no-chain-fix       disable parity-chain post-processing after a failed decode
   --read-bits N        read-pattern bits: 1 = hard, 3 = soft     [1 bsc / 3 awgn]
   --llr-lut a,b,...    LLR per read pattern (2^read-bits values, pattern 0 =
                        strongest '0'); sim default: channel-matched LUT per
@@ -163,7 +172,7 @@ FixedConfig get_fixed(const Args& a) {
     c.norm_num = std::stoi(n.substr(0, pos));
     c.norm_shift = std::stoi(n.substr(pos + 1));
   }
-  c.max_iter = int(a.num("iters", 20));
+  c.max_iter = int(a.num("iters", 30));
   c.early_term = !a.has("no-et");
   const std::string et = a.str("et", "flags+check");
   if (et == "sweep") c.et_mode = EtMode::Sweep;
@@ -172,6 +181,7 @@ FixedConfig get_fixed(const Args& a) {
   else if (et == "syndrome") c.et_mode = EtMode::Syndrome;
   else throw std::runtime_error("--et expects sweep, flags, flags+check or syndrome");
   c.et_check_max = int(a.num("et-check-max", 4));
+  c.chain_fix = !a.has("no-chain-fix");
   const bool awgn = a.str("channel", "bsc") == "awgn";
   c.read_bits = int(a.num("read-bits", a.num("soft-bits", awgn ? 3 : 1)));
   if (a.has("llr-lut")) c.llr_lut = parse_llr_lut(a.str("llr-lut", ""));
@@ -233,6 +243,7 @@ int cmd_vectors(const Args& a) {
   vc.frames_per_point = int(a.num("frames-per-point", 1));
   vc.seed = uint64_t(a.num("vec-seed", 1));
   vc.trace_iters = int(a.num("trace-iters", 0));
+  vc.plant_chain = int(a.num("plant-chain", 0));
   vc.pipe = get_pipe(a, vc.dec.nh);
   const bool opt = a.str("sched", "opt") == "opt";
   if (!opt && a.str("sched", "opt") != "natural") throw std::runtime_error("--sched expects natural or opt");
@@ -310,6 +321,143 @@ int cmd_build(const Args& a) {
   return 0;
 }
 
+ChannelConfig get_channel(const Args& a, const FixedConfig& f) {
+  ChannelConfig cc;
+  cc.kind = a.str("channel", "bsc") == "awgn" ? ChannelConfig::AWGN : ChannelConfig::BSC;
+  cc.ch_bits = f.ch_bits;
+  cc.hard_llr = int(a.num("hard-llr", 0));
+  cc.read_bits = f.read_bits;
+  cc.step_sigma = a.real("step", 0.5);
+  cc.llr_scale = a.real("llr-scale", 0.0);
+  return cc;
+}
+
+// One simulated frame, identical in sim and replay: random info, encode,
+// channel. Reproducible from (sim_seed, frame f, point pt).
+void make_frame(const QcCode& q, const Encoder& enc, const Channel& ch, double pt, uint64_t sim_seed, long long f,
+                std::vector<uint8_t>& info, std::vector<uint8_t>& cw, std::vector<uint8_t>& tx, uint8_t* rd,
+                double* ld) {
+  std::mt19937_64 rng(sim_seed ^ (uint64_t(f) * 0x9E3779B97F4A7C15ull) ^ uint64_t(std::llround(pt * 1e6)));
+  info.resize(q.info_bits);
+  for (auto& b : info) b = rng() & 1;
+  cw = enc.encode(info);
+  tx = to_tx(q, cw);
+  ch.transmit(tx.data(), q.n_tx(), rng, rd, ld);
+}
+
+// Re-run one frame of a sim run (same --sim-seed, --frame and --point) and
+// show where it went wrong: residual error bits, unsatisfied checks and the
+// per-iteration trajectory.
+int cmd_replay(const Args& a) {
+  QcCode q = get_code(a);
+  FixedConfig fcfg = get_fixed(a);
+  set_schedule(a, q, fcfg);
+  const ChannelConfig cc = get_channel(a, fcfg);
+  if (!a.has("point") || !a.has("frame")) throw std::runtime_error("replay needs --point and --frame");
+  const double pt = a.real("point", 0);
+  const long long f = a.num("frame", 0);
+  const uint64_t sim_seed = uint64_t(a.num("sim-seed", 12345));
+  Channel ch(cc, pt, q.rate());
+  if (fcfg.llr_lut.empty()) fcfg.llr_lut = ch.matched_lut();  // as sim does
+  Encoder enc(q);
+  std::vector<uint8_t> info, cw, tx, rd(q.n_tx()), hard;
+  make_frame(q, enc, ch, pt, sim_seed, f, info, cw, tx, rd.data(), nullptr);
+  long raw = 0;
+  for (int i = 0; i < q.n_tx(); ++i) raw += (rd[i] >> (cc.read_bits - 1)) != tx[i];
+  std::printf("frame %lld at %s, sim_seed %llu: %ld raw hard-read errors\n", f, ch.describe().c_str(),
+              (unsigned long long)sim_seed, raw);
+
+  // Column weights and checks per bit, for classifying residual errors.
+  std::vector<int> colw(q.nb, 0);
+  for (const auto& L : q.layers)
+    for (const Edge& e : L) ++colw[e.col];
+  auto unsat_rows = [&](const std::vector<uint8_t>& h) {
+    std::vector<std::pair<int, int>> rows;
+    for (int l = 0; l < q.mb; ++l)
+      for (int i = 0; i < q.z; ++i) {
+        uint8_t s = 0;
+        for (const Edge& e : q.layers[l]) s ^= h[size_t(e.col) * q.z + (i + e.shift) % q.z];
+        if (s) rows.push_back({l, i});
+      }
+    return rows;
+  };
+
+  std::printf("%5s %8s %10s %8s %6s\n", "iter", "layers", "cw_errors", "unsat", "conv");
+  DecodeResult r;
+  for (int it = 1; it <= fcfg.max_iter; ++it) {
+    FixedConfig c = fcfg;
+    c.max_iter = it;
+    FixedDecoder dec(q, c);
+    r = dec.decode_read(rd.data(), hard);
+    long cwe = 0;
+    for (int p = 0; p < q.n_full(); ++p) cwe += hard[p] != cw[p];
+    std::printf("%5d %8d %10ld %8ld %6d\n", it, r.layers, cwe, q.syndrome_weight(hard), int(r.converged));
+    if (r.converged) break;
+  }
+  FixedDecoder dec(q, fcfg);
+  r = dec.decode_read(rd.data(), hard);
+  std::vector<int> errs;
+  for (int p = 0; p < q.n_full(); ++p)
+    if (hard[p] != cw[p]) errs.push_back(p);
+  const auto rows = unsat_rows(hard);
+  std::printf("final: %s after %d layers, %zu codeword bit errors, %zu unsatisfied checks\n",
+              r.converged ? "converged" : "NOT converged", r.layers, errs.size(), rows.size());
+  if (!errs.empty() && errs.size() <= 64) {
+    std::printf("residual error pattern (a,b) = (%zu,%zu)\n", errs.size(), rows.size());
+    std::printf("%8s %6s %6s %7s %4s %7s %6s %4s\n", "bit", "col", "offset", "kind", "dv", "unsat", "APP", "raw");
+    for (int p : errs) {
+      const int c = p / q.z, j = p % q.z;
+      int nun = 0;
+      for (const auto& rw : rows)
+        for (const Edge& e : q.layers[rw.first])
+          if (e.col == c && (rw.second + e.shift) % q.z == j) ++nun;
+      const int t = q.full_to_tx(p);
+      std::printf("%8d %6d %6d %7s %4d %7d %6d %4s\n", p, c, j, c < q.kb ? "info" : "parity", colw[c], nun,
+                  dec.app_value(p), t < 0 ? "-" : ((rd[t] >> (cc.read_bits - 1)) != tx[t] ? "err" : "ok"));
+    }
+  }
+  return 0;
+}
+
+int cmd_tsearch(const Args& a) {
+  QcCode q = get_code(a);
+  FixedConfig fcfg = get_fixed(a);
+  set_schedule(a, q, fcfg);
+  TsSearchParams p;
+  p.min_size = int(a.num("min-size", 3));
+  p.max_size = int(a.num("max-size", 12));
+  p.trials_per_col = int(a.num("trials", 4));
+  p.seed = uint64_t(a.num("ts-seed", 1));
+  p.threads = int(a.num("threads", 0));
+  std::printf("trapping-set search: %d block columns x %d trials, cluster sizes %d..%d, decoder max %d it\n", q.nb,
+              p.trials_per_col, p.min_size, p.max_size, fcfg.max_iter);
+  const auto t0 = std::chrono::steady_clock::now();
+  const TsSearchResult r = impulse_search(q, fcfg, p);
+  std::cout << r.summary();
+  std::printf("%.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  return 0;
+}
+
+int cmd_chains(const Args& a) {
+  QcCode q = get_code(a);
+  FixedConfig fcfg = get_fixed(a);
+  set_schedule(a, q, fcfg);
+  const auto points = parse_list(a.str("points", "0.004,0.006"));
+  const int kmin = int(a.num("k-min", 2)), kmax = int(a.num("k-max", 7));
+  const long frames = a.num("frames", 2000);
+  std::printf("dual-diagonal parity chains: plant k consecutive weight-2 parity bits + BSC noise at p\n");
+  for (double p : points) {
+    const auto st = parity_chain_sampling(q, fcfg, p, kmin, kmax, frames, uint64_t(a.num("sim-seed", 12345)),
+                                          int(a.num("threads", 0)));
+    std::printf("p=%g\n   k   frames  failures  P(fail|k)   contribution to FER\n", p);
+    for (const auto& s : st)
+      std::printf("%4d %8ld %9ld %10.3e   %10.3e\n", s.k, s.frames, s.failures, s.p_fail(),
+                  double(q.mb - s.k) * q.z * std::pow(p, s.k) * (1 - p) * (1 - p) * s.p_fail());
+    std::printf("  parity-chain floor estimate: FER ~ %.3e\n", parity_chain_floor(q, st, p));
+  }
+  return 0;
+}
+
 int cmd_sim(const Args& a) {
   QcCode q = get_code(a);
   std::cout << q.summary();
@@ -322,13 +470,7 @@ int cmd_sim(const Args& a) {
   flcfg.early_term = fcfg.early_term;
   const bool use_float = a.str("decoder", "fixed") == "float";
 
-  ChannelConfig cc;
-  cc.kind = a.str("channel", "bsc") == "awgn" ? ChannelConfig::AWGN : ChannelConfig::BSC;
-  cc.ch_bits = fcfg.ch_bits;
-  cc.hard_llr = int(a.num("hard-llr", 0));
-  cc.read_bits = fcfg.read_bits;
-  cc.step_sigma = a.real("step", 0.5);
-  cc.llr_scale = a.real("llr-scale", 0.0);
+  const ChannelConfig cc = get_channel(a, fcfg);
 
   const auto points = parse_list(a.str("points", cc.kind == ChannelConfig::BSC ? "0.004,0.005,0.006" : "4,4.25,4.5"));
   const long max_frames = a.num("frames", 500);
@@ -389,24 +531,17 @@ int cmd_sim(const Args& a) {
       std::unique_ptr<FloatDecoder> fldec;
       if (use_float) fldec = std::make_unique<FloatDecoder>(q, flcfg);
       else fdec = std::make_unique<FixedDecoder>(q, pcfg);
-      std::vector<uint8_t> info(q.info_bits), hard;
+      std::vector<uint8_t> info(q.info_bits), hard, cw, tx;
       std::vector<uint8_t> rd(q.n_tx());
       std::vector<double> ld(q.n_tx());
       while (!stop) {
         const long long f = next++;
         if (f >= max_frames) break;
-        std::mt19937_64 rng(sim_seed ^ (uint64_t(f) * 0x9E3779B97F4A7C15ull) ^ uint64_t(std::llround(pt * 1e6)));
-        for (auto& b : info) b = rng() & 1;
-        const auto cw = enc.encode(info);
-        const auto tx = to_tx(q, cw);
+        make_frame(q, enc, ch, pt, sim_seed, f, info, cw, tx, use_float ? nullptr : rd.data(),
+                   use_float ? ld.data() : nullptr);
         DecodeResult r;
-        if (use_float) {
-          ch.transmit(tx.data(), q.n_tx(), rng, nullptr, ld.data());
-          r = fldec->decode(ld.data(), hard);
-        } else {
-          ch.transmit(tx.data(), q.n_tx(), rng, rd.data(), nullptr);
-          r = fdec->decode_read(rd.data(), hard);
-        }
+        if (use_float) r = fldec->decode(ld.data(), hard);
+        else r = fdec->decode_read(rd.data(), hard);
         long be = 0;
         for (int i = 0; i < q.info_bits; ++i) be += hard[i] != info[i];
         if (flog && (be || !r.converged)) {
@@ -483,6 +618,9 @@ int main(int argc, char** argv) {
     if (a.cmd == "sched") return cmd_sched(a);
     if (a.cmd == "vectors") return cmd_vectors(a);
     if (a.cmd == "sim") return cmd_sim(a);
+    if (a.cmd == "replay") return cmd_replay(a);
+    if (a.cmd == "tsearch") return cmd_tsearch(a);
+    if (a.cmd == "chains") return cmd_chains(a);
     std::cerr << kUsage;
     return 1;
   } catch (const std::exception& e) {

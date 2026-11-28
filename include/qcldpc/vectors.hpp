@@ -25,6 +25,8 @@ struct VectorConfig {
   uint64_t seed = 1;
   int trace_iters = 0;          // iterations of app_wr/c2v_wr/layer traffic to dump (0 = all)
   PipeParams pipe;              // for the exported schedule package (nh is taken from dec)
+  int plant_chain = 0;          // > 0: also flip a run of this many consecutive dual-diagonal
+                                // parity bits (random start and offset) in every frame
 };
 
 // Writes, under dir:
@@ -43,6 +45,7 @@ struct VectorConfig {
 //                       record = {sp, idx, min2, min1}
 //     layer.mem         one line per processed layer: its early-termination flag
 //     et_check.mem      one line per read-only check pass (flags+check)
+//     post.mem          APP sign flips of parity-chain post-processing (if rescued)
 //     hard.mem          decoded info bytes (decoder hard decisions, same bit order)
 //     expect.svh        localparams: converged, layers, line counts, error counts
 // Returns a one-line-per-vector summary.

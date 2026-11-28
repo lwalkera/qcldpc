@@ -171,7 +171,7 @@ were 0.0065 and 0.0055.
 Block RAM is about the same as at Nh = 32 (see *FPGA target*). The cost is
 lanes and two 64 × 8 b, 6-stage rotators. Pages that hit
 max iterations, or need a soft re-read, need an input queue to absorb them,
-because a 20-iteration page takes about 2.7× the per-page budget.
+because a page that runs the full 30 iterations (the default limit) takes about 4× the per-page budget.
 
 ## FPGA target: AMD 7-series (Artix-7 / Kintex-7)
 
@@ -226,6 +226,91 @@ Nh = 64), and the RBER where the measured cost reaches it:
 Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or XC7K70T and up.**
 On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
 costs 14 more RAMB36 and about 6 k LUTs, and restores the margin.
+
+## Error floor
+
+Plain Monte-Carlo reaches FER around 1e-5 to 1e-6 per point, at about
+40 frames/s here or far more on a modern machine (see `scripts/run_floor.bat`).
+Below that, the floor comes from small trapping sets, which two tools search
+for directly (`include/qcldpc/floor.hpp`):
+
+* `qcldpc tsearch` grows error clusters shaped like trapping sets. It starts
+  from each block column (offset 0 suffices by QC symmetry), then repeatedly
+  adds the bit that minimises the number b of unsatisfied checks. Each (a, b)
+  pattern is decoded as the only errors.
+* `qcldpc chains` importance-samples the trapping set the search found:
+  runs of consecutive **dual-diagonal parity bits**. It plants a length-k
+  chain plus BSC background noise at p, then estimates
+  FER ≈ Σₖ (mb − k)·z·pᵏ·(1 − p)²·P(fail | k).
+
+**Finding: dual-diagonal parity chains are absorbing sets.** Parity columns
+kb+1 … kb+mb−1 have weight 2 and shift 0. k consecutive wrong ones at one offset
+leave only the two end checks unsatisfied: a (k, 2) trapping set. The interior
+checks are satisfied, so they reinforce the wrong values. Each end bit sees
+one check saying flip and one saying keep, and the channel also says keep.
+Min-sum cannot leave that state. Measured with 200 planted frames per k and
+the plain decoder:
+
+| k | P(fail \| k), p = 0.004 | P(fail \| k), p = 0.006 |
+|---|---|---|
+| 2–3 | 0 | 0 |
+| 4 | ≈ 1% | ≈ 2% |
+| ≥ 5 | 100% | 100% |
+
+That gives a floor of FER ≈ 5e-8 at RBER 0.004 and ≈ 4.5e-7 at 0.006, mostly
+from k = 4 and 5. It is detected (early termination not met), so it costs a
+re-read rather than corrupting data, but it sits right where the waterfall
+ends.
+
+**Fix: parity-chain post-processing (`chain_fix`, default on).** It runs only
+after a failed decode:
+1. One read-only syndrome sweep finds the unsatisfied rows; give up beyond 16.
+2. Try no flip, then each bit of the weight-3 parity column kb implied by an
+   unsatisfied row. Toggle that bit's rows; every offset must then hold an
+   even number of unsatisfied rows.
+3. Pair the rows at each offset in row order and flip the chain bits between
+   each pair (APP v → −v, 0 → −1).
+4. Accept only if a verification sweep finds a zero syndrome, so the fix is
+   exact. Info bits are never touched.
+
+It costs two or three sweeps of reads, only on failed frames, so throughput
+is unaffected. In the RTL it is a small post-processing FSM over the existing
+read path, plus an unsatisfied-row FIFO of 16 entries. With it, `chains`
+rescued every planted chain of length 4–8 at p = 0.006 (0 failures in 200
+frames per k). The tests check that every stuck chain on dv = 3 and dv = 4 test
+codes is rescued exactly. Vectors record the flips (`post.mem`).
+
+`tsearch` with the fix (574 block columns × 2 trials, clusters of 3–12 bits,
+each decoded on its own): no cluster of up to 6 bits fails. Failures start at
+a = 7: 1 failure at a = 7, 3 at a = 8. These are an info bit plus
+parity-chain pieces, which the fix deliberately leaves alone. Their
+contribution is about p⁷ × (count), roughly 1e-12 at RBER 0.007.
+
+**Deep Monte-Carlo (Windows campaign, 1 000 000 frames at RBER 0.007, max 20
+iterations, no chain fix):** 21 frames had data errors (FER 2.1e-5) and none
+were undetected. Another 8 had correct data but never satisfied every check.
+`qcldpc replay` of all 29 frames (they regenerate bit-identically from the
+log):
+
+* The 8 data-correct failures were slow convergence that ended with a lone
+  dual-diagonal parity bit. **The chain fix rescues all 8.**
+* None of the 21 is a trapping set. About 14 were still converging at the
+  limit, with codeword errors falling steadily (e.g. 548, 441, 218, 69, 8),
+  and 7 had stalled at 600–850 errors.
+* With a higher iteration limit (same frames, chain fix on), the 21 shrink:
+
+| max iterations | frames with data errors | FER at RBER 0.007 |
+|---|---|---|
+| 20 (previous default) | 21 | 2.1e-5 |
+| **30 (default)** | 4 | 4e-6 |
+| 40 | 3 | 3e-6 |
+| 60 | 2 | 2e-6 |
+
+At this point the iteration limit, not a floor, sets the FER. The extra
+iterations only cost time on the rare failing page, so **the default limit is
+now 30**. Results elsewhere in this README marked "max 20" were measured
+before the change. Average iterations are unaffected, because only frames
+still failing at 20 use the extra ten.
 
 ## Early termination
 
@@ -306,11 +391,11 @@ overlapped pipeline would read stale APP data 15 times per iteration.
 `qcldpc vectors --out DIR` writes a self-contained, deterministic set for the
 SystemVerilog testbench. It includes the code tables, the Nh = 64 optimised
 schedule ROMs, the LUT, and one directory per frame. Default frames: BSC at
-RBER 0 (noiseless), 0.003, 0.006 and 0.0085 (fails after 20 iterations). With
+RBER 0 (noiseless), 0.003, 0.006 and 0.0085 (fails after 30 iterations). With
 `--channel awgn` the frames are 3-bit soft reads at 0, 4.4, 4.2 and 4.0 dB. Use
 `--points` and `--frames-per-point` for other sets, and `--trace-iters N` to
 limit the memory-traffic dump. Generation takes about a second. The default
-set is about 38 MB, mostly the failing frame, so `vectors/` is git-ignored.
+set is about 47 MB, mostly the failing frame, so `vectors/` is git-ignored.
 
 Each frame contains:
 * `read.mem`: the read patterns the decoder consumes.
@@ -356,8 +441,9 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
 
 ## Next steps
 
-1. Error-floor work: trapping-set-aware construction, longer runs or
-   importance sampling, and checking the 4/8/6-bit widths.
+1. Error floor: fold in the Windows campaign (deep FER, 5/9/7-bit and float
+   comparison, soft read, larger `chains` / `tsearch` runs). Classify its
+   failure logs with `qcldpc replay`.
 2. RTL: encoder, then decoder datapath (lane CNU, rotator, RAM banks, control
    from `sched_nh64.mem` and `group_start_nh64.mem`), checked against
    `qcldpc vectors`.

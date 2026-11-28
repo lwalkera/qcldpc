@@ -33,12 +33,12 @@ static std::vector<uint8_t> rand_bits(int n, std::mt19937_64& rng) {
   return v;
 }
 
-static QcCode small_code(int z = 64, int info = 2000, int parity = 8 * 64, uint64_t seed = 7) {
+static QcCode small_code(int z = 64, int info = 2000, int parity = 8 * 64, uint64_t seed = 7, int dv = 3) {
   BuildParams p;
   p.info_bits = info;  // not a multiple of z -> exercises shortening
   p.parity_bits = parity;
   p.z = z;
-  p.dv = 3;
+  p.dv = dv;
   p.seed = seed;
   return QcCode::build(p);
 }
@@ -361,6 +361,40 @@ static void test_pipeline(const QcCode& q, int nh, bool expect_stall_free) {
               sd.cycles_per_iter, sn.cycles_per_iter, stale, so.cycles_per_iter, so.ideal_per_iter);
 }
 
+// Parity-chain post-processing: a planted run of wrong dual-diagonal parity
+// bits defeats min-sum on its own and is rescued exactly by chain_fix.
+static void test_chain_fix(const QcCode& q) {
+  std::printf("parity-chain post-processing: ");
+  Encoder enc(q);
+  std::mt19937_64 rng(41);
+  int stuck = 0, rescued = 0, n = 0;
+  for (int k = 5; k <= q.mb - 1; ++k)
+    for (int start = 1; start + k - 1 <= q.mb - 1; ++start) {
+      const auto cw = enc.encode(rand_bits(q.info_bits, rng));
+      const auto tx = to_tx(q, cw);
+      std::vector<uint8_t> rd(tx);
+      const int off = int(rng() % q.z);
+      for (int i = 0; i < k; ++i) rd[q.full_to_tx((q.kb + start + i) * q.z + off)] ^= 1;
+      for (bool fix : {false, true}) {
+        FixedConfig c;
+        c.nh = 16;
+        c.chain_fix = fix;
+        FixedDecoder dec(q, c);
+        std::vector<uint8_t> hard;
+        const auto r = dec.decode_read(rd.data(), hard);
+        if (!fix) stuck += !(r.converged && hard == cw);
+        else {
+          rescued += r.converged && hard == cw && r.chain_fix == 1;
+          if (r.converged) CHECK(hard == cw);
+        }
+      }
+      ++n;
+    }
+  CHECK(stuck > 0);       // min-sum alone gets stuck on these
+  CHECK(rescued == stuck);  // and post-processing rescues every one
+  std::printf("ok (%d planted chains of length >= 5: %d stuck without, all rescued with)\n", n, stuck);
+}
+
 // ---- test-vector replay -------------------------------------------------
 // Reads the dumped files back with nothing but the documented formats.
 static std::vector<std::vector<uint8_t>> read_mem(const std::string& path) {  // LSB-first bits per line
@@ -404,8 +438,8 @@ static int clog2i(long v) {
   return b;
 }
 
-static void test_vectors(const QcCode& q, int nh) {
-  std::printf("test-vector replay (nh=%d): ", nh);
+static void test_vectors(const QcCode& q, int nh, int plant_chain = 0) {
+  std::printf("test-vector replay (nh=%d%s): ", nh, plant_chain ? ", planted parity chains" : "");
   namespace fs = std::filesystem;
   const std::string dir = (fs::temp_directory_path() / ("qcldpc_vec_test_" + std::to_string(nh))).string();
   fs::remove_all(dir);
@@ -415,6 +449,7 @@ static void test_vectors(const QcCode& q, int nh) {
   vc.pipe.nh = nh;
   vc.dec.schedule = optimize_schedule(q, vc.pipe);
   vc.points = {0, 0.01, 0.05};  // noiseless, correctable, (likely) failing
+  vc.plant_chain = plant_chain;
   write_test_vectors(q, vc, dir);
 
   const int G = q.z / nh, app_bits = vc.dec.app_bits, app_max = (1 << (app_bits - 1)) - 1;
@@ -485,6 +520,16 @@ static void test_vectors(const QcCode& q, int nh) {
     }
     CHECK(addr_ok);
     CHECK(li == aw.size() && long(aw.size()) == expect_param(vd + "/expect.svh", "VEC_APP_WRITES"));
+    {  // parity-chain post-processing flips
+      const int wbank = std::max(1, clog2i(nh));
+      const auto pf = read_mem(vd + "/post.mem");
+      CHECK(long(pf.size()) == expect_param(vd + "/expect.svh", "VEC_POST_FLIPS"));
+      for (const auto& w : pf) {
+        const long b = field(w, 0, wbank), addr = field(w, wbank, waddr);
+        int& v = app[size_t(addr / G) * q.z + size_t(b) * G + addr % G];
+        v = v == 0 ? -1 : -v;
+      }
+    }
     const auto hb = read_mem(vd + "/hard.mem");
     bool hard_ok = true;
     long be = 0;
@@ -519,8 +564,15 @@ static void test_vectors(const QcCode& q, int nh) {
     }
   }
   CHECK(converged >= 2);
+  int rescued = 0;
+  for (int v = 0; v < 3; ++v) {
+    char name[16];
+    std::snprintf(name, sizeof name, "/vec%03d", v);
+    rescued += expect_param(dir + name + "/expect.svh", "VEC_CHAIN_FIX") == 1;
+  }
+  if (plant_chain) CHECK(rescued >= 1);  // the post.mem path is exercised
   fs::remove_all(dir);
-  std::printf("ok (%d/3 converged)\n", converged);
+  std::printf("ok (%d/3 converged, %d rescued by chain fix)\n", converged, rescued);
 }
 
 // Early-termination rules: every stop is exact (converged => codeword), and
@@ -602,6 +654,9 @@ int main() {
   test_pipeline(s, 16, false);
   test_pipeline(s, 64, false);
   test_vectors(s, 16);
+  test_vectors(s, 16, 6);
+  test_chain_fix(s);
+  test_chain_fix(small_code(64, 2000, 8 * 64, 7, 4));  // dv = 4, like the default code
 
   // Full-size default NAND code (16 KiB + 144 B metadata in an 18352 B page).
   BuildParams p;
