@@ -15,7 +15,8 @@ add_library(qcldpc_core
   src/code.cpp
   src/encoder.cpp
   src/decoder.cpp
-  src/channel.cpp)
+  src/channel.cpp
+  src/schedule.cpp)
 target_include_directories(qcldpc_core PUBLIC include)
 
 add_executable(qcldpc src/main.cpp)

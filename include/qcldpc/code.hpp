@@ -48,9 +48,9 @@ class QcCode {
   int info_bits = 0;
   // Parity-structure parameters (derived by validate()).
   int x_row = 0, p0_s_end = 0, p0_s_mid = 0;
-  // One entry per block row ("layer"). The edge order within a layer is the
-  // hardware processing order and therefore part of the bit-exact spec
-  // (it decides min1 index tie-breaking).
+  // One entry per block row ("layer"), in decoding (layer) order. The edge
+  // order here is the "natural" order; the hardware processing order for a
+  // given Nh is a Schedule (schedule.hpp).
   std::vector<std::vector<Edge>> layers;
 
   static QcCode build(const BuildParams& p, std::string* log = nullptr);

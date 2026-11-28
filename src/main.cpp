@@ -14,6 +14,7 @@
 #include "qcldpc/code.hpp"
 #include "qcldpc/decoder.hpp"
 #include "qcldpc/encoder.hpp"
+#include "qcldpc/schedule.hpp"
 
 using namespace qcldpc;
 
@@ -24,6 +25,8 @@ const char* kUsage = R"(usage: qcldpc <command> [options]
 commands
   build   construct a code       (--out FILE [--export DIR])
   info    print code + cycle statistics + hardware estimate
+  sched   pipeline-hazard model: natural vs optimised schedule for --nh
+          (--export DIR writes the schedule ROMs)
   sim     Monte-Carlo FER/BER simulation
 
 code options (used when --code is not given)
@@ -65,6 +68,13 @@ sim options
   --threads N                                                   [hw]
   --sim-seed N                                                  [12345]
   --fclk MHz           clock for throughput estimate            [250]
+  --sched natural|opt  decoder edge/group order (results are identical;
+                       internal C2V index state follows the schedule) [natural]
+
+pipeline options (sched, info, build --export)
+  --latency N          last APP read issue -> first write issue [8]
+  --w2r N              write issue -> earliest read that sees it [1]
+  --qbufs N            Q buffers (groups in flight)              [2]
 )";
 
 struct Args {
@@ -141,6 +151,21 @@ FixedConfig get_fixed(const Args& a) {
   return c;
 }
 
+PipeParams get_pipe(const Args& a, int nh) {
+  PipeParams p;
+  p.nh = nh;
+  p.latency = int(a.num("latency", 8));
+  p.w2r = int(a.num("w2r", 1));
+  p.qbufs = int(a.num("qbufs", 2));
+  return p;
+}
+
+void set_schedule(const Args& a, const QcCode& q, FixedConfig& c) {
+  const std::string s = a.str("sched", "natural");
+  if (s == "opt") c.schedule = optimize_schedule(q, get_pipe(a, c.nh));
+  else if (s != "natural") throw std::runtime_error("--sched expects natural or opt");
+}
+
 std::vector<double> parse_list(const std::string& s) {
   std::vector<double> v;
   std::stringstream ss(s);
@@ -163,7 +188,57 @@ int cmd_info(const Args& a) {
   std::cout << "  input LLR LUT        : " << f.read_bits << "-bit read [";
   for (size_t i = 0; i < f.llr_lut.size(); ++i) std::cout << (i ? "," : "") << f.llr_lut[i];
   std::cout << "]\n";
-  std::cout << hw_report(q, f, a.real("fclk", 250), a.real("avg-iter", 3.0));
+  const PipeParams pp = get_pipe(a, f.nh);
+  const PipeStats ps = simulate_pipeline(q, optimize_schedule(q, pp), pp);
+  std::cout << hw_report(q, f, a.real("fclk", 250), a.real("avg-iter", 3.0), pp.latency, &ps);
+  return 0;
+}
+
+int cmd_sched(const Args& a) {
+  QcCode q = get_code(a);
+  const PipeParams pp = get_pipe(a, int(a.num("nh", 64)));
+  const int G = q.z / pp.nh;
+  std::cout << "pipeline: Nh=" << pp.nh << " G=" << G << " latency=" << pp.latency << " w2r=" << pp.w2r
+            << " qbufs=" << pp.qbufs << "\n";
+  auto row = [&](const char* name, const Schedule& s, PipeParams p) {
+    std::vector<PipeEvent> tr;
+    const PipeStats st = simulate_pipeline(q, s, p, &tr);
+    std::printf("  %-28s %7ld cycles/it  (+%5ld stall cycles, %5ld stalled reads)  trace check: %s\n", name,
+                st.cycles_per_iter, st.stalls_per_iter, st.stalled_reads,
+                check_trace(tr, p) ? "FAIL" : "ok");
+    return st;
+  };
+  PipeParams drained = pp;
+  drained.overlap = false;
+  PipeParams unchecked = pp;
+  unchecked.enforce = false;
+  row("natural, layers drained", Schedule(), drained);
+  row("natural, overlapped", Schedule(), pp);
+  {
+    std::vector<PipeEvent> tr;
+    simulate_pipeline(q, Schedule(), unchecked, &tr);
+    std::printf("  %-28s %7s             %ld reads in 4 simulated iterations would see stale APP data\n", "natural, no stall logic", "",
+                check_trace(tr, unchecked));
+  }
+  std::string log;
+  const Schedule opt = optimize_schedule(q, pp, &log);
+  const PipeStats st = row("optimised, overlapped", opt, pp);
+  {
+    std::vector<PipeEvent> tr;
+    simulate_pipeline(q, opt, unchecked, &tr);
+    std::printf("  %-28s %7s             %ld reads in 4 simulated iterations would see stale APP data\n", "optimised, no stall logic", "",
+                check_trace(tr, unchecked));
+  }
+  const int margin = hazard_free_latency(q, opt, pp);
+  if (margin >= 0) std::printf("optimised schedule needs no stall logic for pipeline latency <= %d\n", margin);
+  else std::printf("optimised schedule needs stall logic at every latency\n");
+  std::cout << "optimiser: " << log;
+  std::printf("ideal %ld cycles/iteration; optimised schedule is %.2f%% above ideal\n", st.ideal_per_iter,
+              100.0 * (st.cycles_per_iter - st.ideal_per_iter) / st.ideal_per_iter);
+  if (a.has("export")) {
+    export_schedule(q, opt, pp, st, a.str("export", "rtl_gen"));
+    std::cout << "exported schedule ROMs for nh=" << pp.nh << " to " << a.str("export", "") << "\n";
+  }
   return 0;
 }
 
@@ -174,7 +249,12 @@ int cmd_build(const Args& a) {
   std::cout << q.summary() << "saved " << out << "\n";
   if (a.has("export")) {
     q.export_rtl(a.str("export", "rtl_gen"));
-    std::cout << "exported RTL tables to " << a.str("export", "") << "\n";
+    const PipeParams pp = get_pipe(a, int(a.num("nh", 64)));
+    const Schedule s = optimize_schedule(q, pp);
+    const PipeStats st = simulate_pipeline(q, s, pp);
+    export_schedule(q, s, pp, st, a.str("export", "rtl_gen"));
+    std::cout << "exported RTL tables and nh=" << pp.nh << " schedule (" << st.summary() << ") to "
+              << a.str("export", "") << "\n";
   }
   return 0;
 }
@@ -183,6 +263,7 @@ int cmd_sim(const Args& a) {
   QcCode q = get_code(a);
   std::cout << q.summary();
   FixedConfig fcfg = get_fixed(a);
+  set_schedule(a, q, fcfg);
   FloatConfig flcfg;
   flcfg.alpha = a.real("alpha", 0.8);
   flcfg.beta = a.real("beta", 0.0);
@@ -293,6 +374,7 @@ int main(int argc, char** argv) {
     Args a = parse(argc, argv);
     if (a.cmd == "build") return cmd_build(a);
     if (a.cmd == "info") return cmd_info(a);
+    if (a.cmd == "sched") return cmd_sched(a);
     if (a.cmd == "sim") return cmd_sim(a);
     std::cerr << kUsage;
     return 1;

@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "qcldpc/code.hpp"
+#include "qcldpc/schedule.hpp"
 
 namespace qcldpc {
 
@@ -52,6 +53,7 @@ struct FixedConfig {
   bool early_term = true;
   int read_bits = 1;            // read-pattern width: 1 = hard read, 3 = 3-bit soft read (1..4)
   std::vector<int> llr_lut;     // LLR per read pattern, 2^read_bits entries; empty => default_llr_lut()
+  Schedule schedule;            // edge / group order (schedule.hpp); empty => natural order
 };
 
 // Default LUT: linear and symmetric over the 2^read_bits levels, from +max
@@ -87,6 +89,8 @@ class FixedDecoder {
 
   const QcCode& code_;
   FixedConfig cfg_;
+  std::vector<std::vector<Edge>> lay_;       // layers in schedule edge order
+  std::vector<int> gstart_;                  // per-layer first group
   int G_, wpb_, app_max_, mag_max_, ch_max_;
   std::vector<int16_t> app_;                 // [bank][c*G + a]
   std::vector<uint8_t> m1_, m2_, sp_;        // per row
@@ -122,7 +126,8 @@ class FloatDecoder {
 };
 
 // Rough architecture cost / throughput estimate for a FixedConfig.
+// sched: optional simulated pipeline result for the schedule in use.
 std::string hw_report(const QcCode& code, const FixedConfig& cfg, double fclk_mhz, double avg_iter,
-                      int pipe_latency = 8);
+                      int pipe_latency = 8, const PipeStats* sched = nullptr);
 
 }  // namespace qcldpc

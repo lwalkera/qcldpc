@@ -77,6 +77,12 @@ FixedDecoder::FixedDecoder(const QcCode& code, const FixedConfig& cfg) : code_(c
   lsp_.assign(cfg.nh, 0);
   lpar_.assign(cfg.nh, 0);
   in_llr_.assign(code.n_tx(), 0);
+  cfg.schedule.validate(code, cfg.nh);
+  const Schedule sch = cfg.schedule.empty() ? Schedule::natural(code, cfg.nh) : cfg.schedule;
+  lay_.resize(code.mb);
+  for (int l = 0; l < code.mb; ++l)
+    for (int e : sch.order[l]) lay_[l].push_back(code.layers[l][e]);
+  gstart_ = sch.group_start;
   set_llr_lut(cfg.llr_lut.empty() ? default_llr_lut(cfg.read_bits, cfg.ch_bits) : cfg.llr_lut);
 }
 
@@ -145,12 +151,13 @@ DecodeResult FixedDecoder::decode(const int8_t* llr, std::vector<uint8_t>& hard)
 bool FixedDecoder::process_layer(int l) {
   const QcCode& q = code_;
   const int z = q.z, nh = cfg_.nh, G = G_;
-  const auto& E = q.layers[l];
+  const auto& E = lay_[l];
   const int dc = int(E.size());
   const long eoff = edge_off_[l];
   bool clean = true;
 
-  for (int g = 0; g < G; ++g) {
+  for (int k = 0; k < G; ++k) {
+    const int g = (gstart_[l] + k) % G;
     const size_t row0 = size_t(l) * z + g;  // row of lane t = row0 + t*G
     for (int t = 0; t < nh; ++t) {
       lm1_[t] = lm2_[t] = 1 << 20;
@@ -310,12 +317,13 @@ DecodeResult FloatDecoder::decode(const double* llr, std::vector<uint8_t>& hard)
 }
 
 // ===========================================================================
-std::string hw_report(const QcCode& q, const FixedConfig& cfg, double fclk_mhz, double avg_iter, int lat) {
+std::string hw_report(const QcCode& q, const FixedConfig& cfg, double fclk_mhz, double avg_iter, int lat,
+                      const PipeStats* sched) {
   const int G = q.z / cfg.nh;
   long cyc_ideal = 0, cyc_drain = 0;
   for (const auto& l : q.layers) {
     cyc_ideal += long(l.size()) * G;
-    cyc_drain += long(l.size()) * G + long(l.size()) + lat;
+    cyc_drain += long(l.size()) * G + long(l.size()) + lat - 1;  // write->read visibility 1 cycle
   }
   const long rows = long(q.mb) * q.z;
   const int idxb = clog2(q.max_row_degree());
@@ -352,6 +360,11 @@ std::string hw_report(const QcCode& q, const FixedConfig& cfg, double fclk_mhz, 
   os.precision(1);
   os << tput(cyc_ideal, avg_iter) << " .. " << tput(cyc_drain, avg_iter) << " MB/s at " << avg_iter
      << " avg iterations; " << tput(cyc_ideal, cfg.max_iter) << " MB/s worst case (" << cfg.max_iter << " it)\n";
+  if (sched) {
+    os << "  scheduled pipeline        : " << sched->summary() << "\n"
+       << "  scheduled throughput      : " << tput(sched->cycles_per_iter, avg_iter) << " MB/s at " << avg_iter
+       << " avg iterations, " << tput(sched->cycles_per_iter, cfg.max_iter) << " MB/s at " << cfg.max_iter << " it\n";
+  }
   return os.str();
 }
 

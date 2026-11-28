@@ -37,7 +37,7 @@ is 57 blocks (1 824 B) and the other 16 B become extra metadata (144 B in all),
 so the codeword fills the page and every byte is correctable. z = 128 would fit
 128 B of metadata exactly (115 × 1147) and performed the same in short runs.
 z = 256 was kept because it has half the layers and circulants and fewer
-pipeline drains: 20.1 k vs 22.7 k cycles per iteration without layer overlap.
+pipeline drains: 20.0 k vs 22.6 k cycles per iteration (at Nh = 32) without layer overlap.
 The previous 18 560 B page code is in git history.
 
 If `info_bits` isn't a multiple of z, the tail of the last info block is
@@ -74,7 +74,8 @@ decoder:
   just bit slicing.
 * **Check-node unit:** edge-serial (one edge per clock per lane) running
   min1/min2/idx/sign. Phase 1 reads `dc` edges, phase 2 writes `dc` edges.
-  Consecutive groups overlap those two phases.
+  Consecutive groups, and consecutive layers, overlap those two phases. The
+  per-Nh schedule makes that overlap hazard-free (see *Pipeline schedule*).
 * **C2V storage:** compressed per row (min1, min2, idx, sign-product: 17 b)
   plus one sign bit per edge.
 * **Min-sum variant:** normalised 3/4 (`m - (m>>2)`), with stored values taken
@@ -91,11 +92,16 @@ organisation without their register-rotation of the whole APP vector, which
 would not scale to 148 k bits.
 
 **Bit-exact contract for the RTL:** the channel LLR is `llr_lut[pattern]`
-with no further scaling. The edge order inside each layer
-(`schedule.mem` order) sets min1 tie-breaking (strict `<`, so the first minimum
-wins). Saturation is symmetric `±(2^(b-1)-1)`, magnitudes clip to c2v width
-before the min compare, and LLR > 0 means bit 0. Group order within a layer is
-free (the RTL may use it to avoid pipeline hazards); layer order is not.
+with no further scaling. Saturation is symmetric `±(2^(b-1)-1)`, magnitudes
+clip to c2v width before the min compare (strict `<`, so the first minimum
+wins), and LLR > 0 means bit 0. Layer order is the code's layer order. Edge
+order and group order within a layer don't change any output: min1/min2 don't
+depend on order, and a tied minimum means min1 == min2. They do change the stored
+min1 index, so to match internal state the RTL uses the same schedule as the
+model (`sched_nh<N>.mem` and `group_start_nh<N>.mem`; `--sched opt` in `sim`).
+Every APP read must see the latest write in layer order. The schedule
+guarantees this without hazard logic for pipeline latency up to
+`MAX_HAZARD_FREE_LATENCY`.
 
 **Encoder:** the parity part is dual-diagonal (IRA, as in 802.11n/5G-NR). The
 encoder is the info-part syndrome per block row (the same banked memory plus
@@ -117,16 +123,17 @@ and 1/120 at 0.0085. There, offset-1 min-sum gave 1/200 at 0.008 and 20/83 at
 ## Throughput target: 400 Mbit/s (USB 2)
 
 400 Mbit/s of user data is 50 MB/s, or one 16 KiB page every 327.7 µs. One
-iteration takes 2183·G cycles if layers fully overlap. If the pipeline drains
-after every layer, it takes 2183·G + 2183 + 57·8 cycles (pipeline latency 8).
+iteration takes 2183·G cycles if layers fully overlap, which the optimised
+schedule achieves (see below). If the pipeline drains after every layer, it
+takes 2183·G + 2183 + 57·7 cycles (pipeline latency 8, 1-cycle write-to-read).
 The table gives the largest **average** iterations per page that still sustain
 400 Mbit/s (overlapped / drained):
 
 | fclk | Nh = 32 | Nh = 64 | Nh = 128 |
 |---|---|---|---|
-| 150 MHz | 2.8 / 2.4 | 5.6 / 4.3 | 11.3 / 7.0 |
+| 150 MHz | 2.8 / 2.5 | 5.6 / 4.3 | 11.3 / 7.1 |
 | 200 MHz | 3.8 / 3.3 | **7.5 / 5.8** | 15.0 / 9.4 |
-| 250 MHz | 4.7 / 4.1 | 9.4 / 7.2 | 18.8 / 11.7 |
+| 250 MHz | 4.7 / 4.1 | 9.4 / 7.2 | 18.8 / 11.8 |
 
 Measured average iterations, hard read, max 20 (these include the roughly one
 extra sweep that early termination needs to confirm convergence):
@@ -135,31 +142,73 @@ extra sweep that early termination needs to confirm convergence):
 |---|---|---|---|---|---|---|---|---|
 | avg it | 2.4 | 2.7 | 3.2 | 3.7 | 4.4 | 5.1 | 6.5 | 8.7 |
 
-**Default is Nh = 64.** At 200 MHz with layer overlap, it sustains 400 Mbit/s
-up to about RBER 0.0065. Without overlap, it does so up to about 0.0055.
+**Default is Nh = 64.** At 200 MHz with the optimised schedule (full overlap),
+it sustains 400 Mbit/s up to about RBER 0.0065. Without overlap, it does so up
+to about 0.0055.
 Storage is about the same as at Nh = 32: 64 APP banks of 2296 × 8 b, one BRAM36
 each. The cost is lanes and two 64 × 8 b, 6-stage rotators. Pages that hit
 max iterations, or need a soft re-read, need an input queue to absorb them,
-because a 20-iteration page takes about 2.7× the per-page budget. Making layer
-overlap hazard-free (next step 1) is worth about 30% here.
+because a 20-iteration page takes about 2.7× the per-page budget.
+
+## Pipeline schedule
+
+`qcldpc sched [--nh N] [--latency L] [--w2r W] [--qbufs Q] [--export DIR]` runs
+a cycle-exact model of the APP pipeline (`include/qcldpc/schedule.hpp`). It
+models one read port and one write port, each moving one edge per clock for
+all Nh lanes, in order. A group's writes start `L` cycles after its last read.
+A read sees a write issued at least `W` cycles earlier. Each group reuses the
+Q buffer of the group `Q` before it. Decoding timing doesn't depend on the
+data, so stalls are static. An independent checker (`check_trace`) replays the
+timed reads and writes. It confirms every read sees the write that sequential
+layered decoding implies. Default code, L = 8, W = 1, Q = 2:
+
+| Nh | ideal | layers drained | natural order, overlapped (stale reads without stall logic) | optimised |
+|---|---|---|---|---|
+| 32 | 17 464 | 20 046 | 17 540 | 17 464 |
+| 64 | 8 732 | 11 314 | 8 856 (15/iteration) | **8 732** |
+| 128 | 4 366 | 6 948 | 4 588 | 4 366 |
+| 256 | 2 183 | 4 765 | 2 695 | 2 184 |
+
+The optimiser is deterministic and takes under a second for Nh ≤ 128:
+1. **Edge order:** each layer writes columns the next layer reads first, and
+   reads columns the previous layer wrote last.
+2. **Group start:** a greedy pick per layer.
+3. **Local search:** swaps edges in any layer that still stalls.
+
+For Nh = 64 step 1 alone reaches zero stalls. The schedule stays hazard-free
+for any pipeline latency up to 35 cycles, so **the RTL needs no hazard
+detection or stall logic**. It just follows the schedule ROM and asserts its
+latency is at most `MAX_HAZARD_FREE_LATENCY`. With the natural order, an
+overlapped pipeline would read stale APP data 15 times per iteration.
+
+`build --export DIR` (or `sched --export DIR`) writes, for the chosen Nh:
+* `sched_nh<N>.mem`: edges in schedule order, same word format as
+  `schedule.mem`.
+* `group_start_nh<N>.mem`: one entry per layer.
+* `qc_sched_nh<N>_pkg.sv`: NH, G, the pipeline assumptions, cycles per
+  iteration and `MAX_HAZARD_FREE_LATENCY`.
+* `stall_nh<N>.mem`: a stall table, written only if some stall remains.
 
 
 ## Layout
 
 ```
-include/qcldpc/  code.hpp encoder.hpp decoder.hpp channel.hpp
-src/             code.cpp (construction, cycles, I/O, RTL export) encoder.cpp decoder.cpp channel.cpp main.cpp
+include/qcldpc/  code.hpp encoder.hpp decoder.hpp channel.hpp schedule.hpp
+src/             code.cpp (construction, cycles, I/O, RTL export) encoder.cpp decoder.cpp channel.cpp
+                 schedule.cpp (pipeline model, schedule optimiser, schedule ROM export) main.cpp
 tests/           test_qcldpc.cpp
-codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem)
+codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem,
+                 sched_nh64.mem, group_start_nh64.mem, qc_sched_nh64_pkg.sv)
 ```
 
 ## Next steps
 
-1. Pipeline-hazard model (about 30% of throughput at the 400 Mbit/s target): pick group/edge order per layer so layer ℓ+1 never
-   reads a word that layer ℓ is still writing. Then report exact cycle counts.
-2. Error-floor work: trapping-set-aware construction, longer runs or
+1. Error-floor work: trapping-set-aware construction, longer runs or
    importance sampling, a bit-flipping first pass for low-RBER pages.
-3. Test-vector dump (channel LLRs, per-layer APP snapshots, final hard
-   decisions) for SV testbench comparison.
+2. Test-vector dump (read patterns, per-layer APP snapshots, final hard
+   decisions) for SV testbench comparison, using the Nh = 64 schedule.
+3. Cheaper early termination, or a bit-flipping first pass. Confirming
+   convergence costs about one iteration per page, most of the 2.4 iterations
+   at low RBER.
 4. RTL: encoder, then decoder datapath (lane CNU, rotator, RAM banks, control
-   from `schedule.mem`).
+   from `sched_nh64.mem` and `group_start_nh64.mem`).

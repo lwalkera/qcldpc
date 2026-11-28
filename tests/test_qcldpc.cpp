@@ -1,4 +1,5 @@
 // Self-checks for the C++ model. Plain asserts, no framework.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -8,6 +9,7 @@
 #include "qcldpc/code.hpp"
 #include "qcldpc/decoder.hpp"
 #include "qcldpc/encoder.hpp"
+#include "qcldpc/schedule.hpp"
 
 using namespace qcldpc;
 
@@ -263,6 +265,92 @@ static void test_soft_read(const QcCode& q, double ebn0, int frames) {
   std::printf("ok (soft %d/%d, hard %d/%d)\n", ok_soft, frames, ok_hard, frames);
 }
 
+// Edge and group order change nothing in the decoder output (see schedule.hpp).
+static void test_schedule_invariance(const QcCode& q, int nh, double p, int frames) {
+  std::printf("schedule invariance (nh=%d, BSC p=%g): ", nh, p);
+  std::mt19937_64 rng(21);
+  const int G = q.z / nh;
+  PipeParams pp;
+  pp.nh = nh;
+  Schedule rnd = Schedule::natural(q, nh);
+  for (int l = 0; l < q.mb; ++l) {
+    std::shuffle(rnd.order[l].begin(), rnd.order[l].end(), rng);
+    rnd.group_start[l] = int(rng() % G);
+  }
+  const Schedule scheds[] = {Schedule(), optimize_schedule(q, pp), rnd};
+  Encoder enc(q);
+  ChannelConfig cc;
+  Channel ch(cc, p, q.rate());
+  for (int f = 0; f < frames; ++f) {
+    auto tx = to_tx(q, enc.encode(rand_bits(q.info_bits, rng)));
+    std::vector<uint8_t> rd(q.n_tx());
+    ch.transmit(tx.data(), q.n_tx(), rng, rd.data(), nullptr);
+    std::vector<uint8_t> ref_hard;
+    DecodeResult ref;
+    for (int k = 0; k < 3; ++k) {
+      FixedConfig cfg;
+      cfg.nh = nh;
+      cfg.max_iter = 10;
+      cfg.schedule = scheds[k];
+      FixedDecoder dec(q, cfg);
+      std::vector<uint8_t> hard;
+      auto r = dec.decode_read(rd.data(), hard);
+      if (k == 0) ref = r, ref_hard = hard;
+      else CHECK(r.layers == ref.layers && r.converged == ref.converged && hard == ref_hard);
+    }
+  }
+  FixedConfig wrong;
+  wrong.nh = nh * 2;
+  wrong.schedule = scheds[1];
+  CHECK(throws([&] { FixedDecoder d(q, wrong); }));  // schedule built for another nh
+  std::printf("ok\n");
+}
+
+// Pipeline model: drained timing matches the closed form, overlap is never
+// slower, the independent trace check agrees with the simulator, and the
+// optimised schedule is no worse than natural.
+static void test_pipeline(const QcCode& q, int nh, bool expect_stall_free) {
+  std::printf("pipeline model (nh=%d): ", nh);
+  const int G = q.z / nh;
+  PipeParams p;
+  p.nh = nh;
+  PipeParams dr = p;
+  dr.overlap = false;
+  long closed = 0;
+  for (const auto& l : q.layers) closed += long(l.size()) * G + long(l.size()) + p.latency + p.w2r - 2;
+  const PipeStats sd = simulate_pipeline(q, Schedule(), dr);
+  CHECK(sd.cycles_per_iter == closed);
+  CHECK(sd.periodic);
+
+  std::vector<PipeEvent> tr;
+  const PipeStats sn = simulate_pipeline(q, Schedule(), p, &tr);
+  CHECK(sn.periodic);
+  CHECK(sn.cycles_per_iter >= sn.ideal_per_iter && sn.cycles_per_iter <= sd.cycles_per_iter);
+  CHECK(sn.cycles_per_iter == sn.ideal_per_iter + sn.stalls_per_iter);
+  CHECK(check_trace(tr, p) == 0);
+
+  PipeParams un = p;
+  un.enforce = false;
+  tr.clear();
+  simulate_pipeline(q, Schedule(), un, &tr);
+  const long stale = check_trace(tr, un);
+  CHECK((stale > 0) == (sn.stalls_per_iter > 0));  // stalls exist exactly when hazards do
+
+  const Schedule opt = optimize_schedule(q, p);
+  tr.clear();
+  const PipeStats so = simulate_pipeline(q, opt, p, &tr);
+  CHECK(so.stalls_per_iter <= sn.stalls_per_iter);
+  CHECK(check_trace(tr, p) == 0);
+  if (expect_stall_free) {
+    CHECK(so.stalls_per_iter == 0);
+    tr.clear();
+    simulate_pipeline(q, opt, un, &tr);
+    CHECK(check_trace(tr, un) == 0);  // no stall logic needed
+  }
+  std::printf("ok (drained %ld, natural %ld (%ld stale reads without stalls), optimised %ld, ideal %ld)\n",
+              sd.cycles_per_iter, sn.cycles_per_iter, stale, so.cycles_per_iter, so.ideal_per_iter);
+}
+
 int main() {
   QcCode s = small_code();
   std::printf("%s", s.summary().c_str());
@@ -275,6 +363,10 @@ int main() {
   test_corrects(s, 0.004, 30, false);
   test_llr_lut(s);
   test_soft_read(s, SOFT_EBN0, 30);
+  test_schedule_invariance(s, 16, 0.01, 10);
+  test_schedule_invariance(s, 64, 0.01, 5);
+  test_pipeline(s, 16, false);
+  test_pipeline(s, 64, false);
 
   // Full-size default NAND code (16 KiB + 144 B metadata in an 18352 B page).
   BuildParams p;
@@ -284,6 +376,7 @@ int main() {
   test_no_4cycles(big);
   test_nh_invariance(big, 0.006, 2);
   test_corrects(big, 0.004, 3, true);
+  test_pipeline(big, 64, true);
 
   std::printf(g_fail ? "\n%d CHECK(S) FAILED\n" : "\nall tests passed\n", g_fail);
   return g_fail ? 1 : 0;
