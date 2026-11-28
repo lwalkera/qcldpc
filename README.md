@@ -1,7 +1,7 @@
 # qcldpc — QC-LDPC model for a NAND-page codec
 
 C++ reference model for a quasi-cyclic LDPC encoder/decoder targeting one
-large codeword per NAND page (16 KiB user + 128 B metadata in ~18–20 KB),
+large codeword per NAND page (16 KiB user data + 144 B metadata, all ECC-protected, filling an 18 352 B page),
 written as the bit-exact golden model for a future, logic-lean SystemVerilog
 implementation.
 
@@ -23,13 +23,22 @@ Parameters: `--info-bytes`, `--cw-bytes` / `--parity-bytes` / `--rate`, `--z`
 
 | | |
 |---|---|
-| info | 132 096 b (16 512 B) |
-| parity | 16 384 b (2 048 B) |
-| codeword | 148 480 b (18 560 B), rate 0.8897 |
-| z / base matrix | 256 / 64 × 580 (kb = 516, mb = 64) |
+| info | 132 224 b (16 528 B = 16 384 data + 144 metadata) |
+| parity | 14 592 b (1 824 B) |
+| codeword | 146 816 b (18 352 B = the whole page), rate 0.9006 |
+| z / base matrix | 256 / 57 × 574 (kb = 517, mb = 57), last info block shortened by 128 b |
 | column weights | 4 (info), 3 (one parity column), 2 (dual-diagonal) |
-| row degree | 34–35, 2193 circulants, 561 408 edges |
+| row degree | 38–39, 2183 circulants, 558 848 edges |
 | girth | 8 (no 4- or 6-cycles; checked by BFS on the lifted graph) |
+
+Parity must be a whole number of z-bit blocks. With 128 B of metadata, the
+1 840 B left over by an 18 352 B page is 57.5 blocks at z = 256. Instead, parity
+is 57 blocks (1 824 B) and the other 16 B become extra metadata (144 B in all),
+so the codeword fills the page and every byte is correctable. z = 128 would fit
+128 B of metadata exactly (115 × 1147) and performed the same in short runs.
+z = 256 was kept because it has half the layers and circulants and fewer
+pipeline drains: 20.1 k vs 22.7 k cycles per iteration without layer overlap.
+The previous 18 560 B page code is in git history.
 
 If `info_bits` isn't a multiple of z, the tail of the last info block is
 shortened (fixed to 0, not stored, and loaded as +max LLR in the decoder).
@@ -94,13 +103,19 @@ Nh rotator), followed by an XOR accumulator; see `include/qcldpc/encoder.hpp`.
 
 ## First results (default code, fixed 4/8/6-bit, Nh-independent)
 
-Hard read (BSC), 20 max iterations, normalised 3/4: 0/120 frame errors at RBER
-0.008 (avg 8.7 it) and 1/120 at 0.0085, the same as the float decoder with
-α=0.8. Offset-1 gave 1/200 at 0.008 and 20/83 at 0.0085. A 3-bit soft read (AWGN proxy) corrects about 1.7% raw
-BER. These are short runs of a few hundred frames, not error-floor data.
+Hard read (BSC), 20 max iterations, normalised 3/4: 0/200 frame errors at RBER
+0.007 (avg 8.7 it), 2/200 at 0.0075 and about 50% at 0.008. 3-bit soft read
+(AWGN proxy, step 0.5σ): 0/100 at raw BER 1.48% (4.2 dB). At 1.67% (4.0 dB) it
+was 22/79 with the channel-matched LUT and 13/100 with the fixed linear LUT
+`7,5,3,1,-1,-3,-5,-7`.
+These are short runs of a few hundred frames, not error-floor data.
 
-`qcldpc info --nh 32`: about 2 Mib of block RAM plus 32 lanes, and
-17.5 k cycles/iteration, or roughly 80 MB/s at 250 MHz and 3 iterations.
+For the earlier 18 560 B page code (rate 0.89, 2 048 B parity): 0/120 at 0.008
+and 1/120 at 0.0085. There, offset-1 min-sum gave 1/200 at 0.008 and 20/83 at
+0.0085, which is why normalised 3/4 is the default.
+
+`qcldpc info --nh 32`: about 1.9 Mib of block RAM plus 32 lanes, and
+17.4 k cycles/iteration, or roughly 79 MB/s at 250 MHz and 3 iterations.
 
 ## Layout
 

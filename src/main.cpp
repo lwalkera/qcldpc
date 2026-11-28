@@ -28,8 +28,9 @@ commands
 
 code options (used when --code is not given)
   --code FILE          load a code saved by 'build'
-  --info-bytes N       information bytes                       [16512 = 16384 + 128]
-  --cw-bytes N         codeword (transmitted) size budget       [18560]
+  --info-bytes N       information bytes                       [16528 = 16384 + 144]
+  --cw-bytes N         codeword (page) size budget; parity is   [18352]
+                       rounded down to a multiple of z
   --parity-bytes N     parity size budget (overrides --cw-bytes)
   --rate R             target code rate (overrides the above)
   --z N                circulant size                           [256]
@@ -92,7 +93,7 @@ Args parse(int argc, char** argv) {
 QcCode get_code(const Args& a) {
   if (a.has("code")) return QcCode::load(a.str("code", ""));
   BuildParams p;
-  p.info_bits = int(a.num("info-bytes", 16512) * 8);
+  p.info_bits = int(a.num("info-bytes", 16528) * 8);
   p.z = int(a.num("z", 256));
   p.dv = int(a.num("dv", 4));
   p.seed = uint64_t(a.num("seed", 1));
@@ -102,9 +103,9 @@ QcCode get_code(const Args& a) {
     const double par = p.info_bits * (1.0 / R - 1.0);
     p.parity_bits = int(std::lround(par / p.z)) * p.z;
   } else if (a.has("parity-bytes")) {
-    p.parity_bits = int(a.num("parity-bytes", 2048) * 8);
+    p.parity_bits = int(a.num("parity-bytes", 1824) * 8);
   } else {
-    const long cw = a.num("cw-bytes", 18560) * 8;
+    const long cw = a.num("cw-bytes", 18352) * 8;
     // Shortening means only info_bits of the info blocks are transmitted.
     p.parity_bits = int(cw - p.info_bits);
   }

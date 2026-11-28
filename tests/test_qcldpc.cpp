@@ -276,7 +276,7 @@ int main() {
   test_llr_lut(s);
   test_soft_read(s, SOFT_EBN0, 30);
 
-  // Full-size default NAND code (16 KiB + 128 B in 18560 B).
+  // Full-size default NAND code (16 KiB + 144 B metadata in an 18352 B page).
   BuildParams p;
   QcCode big = QcCode::build(p);
   std::printf("%s", big.summary().c_str());

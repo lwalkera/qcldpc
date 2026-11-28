@@ -29,8 +29,8 @@ struct Edge {
 };
 
 struct BuildParams {
-  int info_bits = (16384 + 128) * 8;  // user data + metadata
-  int parity_bits = 2048 * 8;         // rounded down to a multiple of z
+  int info_bits = (16384 + 144) * 8;  // user data + metadata (fills the 18352 B page)
+  int parity_bits = (18352 - 16528) * 8;  // 1824 B = 57 blocks at z=256
   int z = 256;                        // circulant (lifting) size
   int dv = 4;                         // column weight of information columns
   uint64_t seed = 1;
