@@ -1,5 +1,7 @@
 // qcldpc - QC-LDPC code construction, encoding and bit-accurate decoder model.
 #include <atomic>
+#include <condition_variable>
+#include <fstream>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -70,6 +72,9 @@ sim options
   --step S             awgn soft threshold spacing / sigma      [0.5]
   --hard-llr N         bsc matched-LUT magnitude                [2^(ch-1)-1]
   --frames N           max frames per point                     [500]
+  --log-failures FILE  append one CSV row per failed frame (reproducible
+                       from sim_seed, frame and point)
+  --progress SEC       status line on stderr every SEC seconds
   --errors N           stop point after N frame errors          [20]
   --threads N                                                   [hw]
   --sim-seed N                                                  [12345]
@@ -355,6 +360,19 @@ int cmd_sim(const Args& a) {
   // drains) in units of one ideal iteration; equals avg_it except for flags+check.
   const int pipe_lat = int(a.num("latency", 8));
   const double iter_cycles = double(q.edges() / q.z) * (q.z / fcfg.nh);
+  // Failure log: one CSV row per frame that failed (info bit errors or no
+  // convergence). Frames are reproducible from (sim_seed, frame, point).
+  std::unique_ptr<std::ofstream> flog;
+  std::mutex flog_mu;
+  if (a.has("log-failures")) {
+    const std::string path = a.str("log-failures", "failures.csv");
+    const bool fresh = !std::ifstream(path).good();
+    flog = std::make_unique<std::ofstream>(path, std::ios::app);
+    if (!*flog) throw std::runtime_error("cannot open " + path);
+    if (fresh)
+      *flog << "point,frame,sim_seed,raw_errors,info_bit_errors,cw_bit_errors,unsat_checks,converged,layers\n";
+  }
+  const double progress_s = a.real("progress", 0.0);
   std::printf("%-10s %8s %6s %10s %10s %8s %8s %6s %6s  %s\n", "point", "frames", "fe", "FER", "BER(info)", "avg_it",
               "cost_it", "undet", "fail", "channel");
 
@@ -362,7 +380,8 @@ int cmd_sim(const Args& a) {
     Channel ch(cc, pt, q.rate());
     FixedConfig pcfg = fcfg;
     if (!use_float && !fixed_lut) pcfg.llr_lut = ch.matched_lut();
-    std::atomic<long> next{0}, frames{0}, fe{0}, bit_err{0}, undet{0}, nfail{0}, layers{0}, cycles{0};
+    // 64-bit counters: long is 32 bits on Windows and long runs overflow it.
+    std::atomic<long long> next{0}, frames{0}, fe{0}, bit_err{0}, undet{0}, nfail{0}, layers{0}, cycles{0};
     std::atomic<bool> stop{false};
     auto worker = [&]() {
       Encoder enc(q);
@@ -374,7 +393,7 @@ int cmd_sim(const Args& a) {
       std::vector<uint8_t> rd(q.n_tx());
       std::vector<double> ld(q.n_tx());
       while (!stop) {
-        const long f = next++;
+        const long long f = next++;
         if (f >= max_frames) break;
         std::mt19937_64 rng(sim_seed ^ (uint64_t(f) * 0x9E3779B97F4A7C15ull) ^ uint64_t(std::llround(pt * 1e6)));
         for (auto& b : info) b = rng() & 1;
@@ -390,6 +409,17 @@ int cmd_sim(const Args& a) {
         }
         long be = 0;
         for (int i = 0; i < q.info_bits; ++i) be += hard[i] != info[i];
+        if (flog && (be || !r.converged)) {
+          long raw = 0, cwe = 0;
+          for (int i = 0; i < q.n_tx(); ++i)
+            raw += use_float ? (ld[i] < 0) != tx[i] : (rd[i] >> (cc.read_bits - 1)) != tx[i];
+          for (int p = 0; p < q.n_full(); ++p) cwe += hard[p] != cw[p];
+          const long unsat = q.syndrome_weight(hard);
+          std::lock_guard<std::mutex> lk(flog_mu);
+          *flog << pt << "," << f << "," << sim_seed << "," << raw << "," << be << "," << cwe << "," << unsat << ","
+                << (r.converged ? 1 : 0) << "," << r.layers << "\n";
+          flog->flush();
+        }
         if (!r.converged) ++nfail;
         if (be) {
           ++fe;
@@ -404,11 +434,35 @@ int cmd_sim(const Args& a) {
     };
     std::vector<std::thread> th;
     for (int i = 0; i < nthreads; ++i) th.emplace_back(worker);
+    // Optional progress line on stderr every progress_s seconds.
+    std::mutex pmu;
+    std::condition_variable pcv;
+    bool workers_done = false;
+    std::thread prog;
+    if (progress_s > 0)
+      prog = std::thread([&]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::unique_lock<std::mutex> lk(pmu);
+        while (!pcv.wait_for(lk, std::chrono::duration<double>(progress_s), [&] { return workers_done; })) {
+          const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          const long long nfr = frames;
+          std::fprintf(stderr, "  [%g] %lld/%lld frames, %lld frame errors, %.0f s, %.1f frames/s\n", pt, nfr,
+                       (long long)max_frames, (long long)fe, el, nfr / el);
+        }
+      });
     for (auto& t : th) t.join();
+    if (prog.joinable()) {
+      {
+        std::lock_guard<std::mutex> lk(pmu);
+        workers_done = true;
+      }
+      pcv.notify_all();
+      prog.join();
+    }
     const double nf = double(frames);
-    std::printf("%-10g %8ld %6ld %10.3e %10.3e %8.2f %8.2f %6ld %6ld  %s\n", pt, long(frames), long(fe), fe / nf,
-                bit_err / (nf * q.info_bits), layers / (nf * q.mb), cycles / (nf * iter_cycles), long(undet),
-                long(nfail), ch.describe().c_str());
+    std::printf("%-10g %8lld %6lld %10.3e %10.3e %8.2f %8.2f %6lld %6lld  %s\n", pt, (long long)frames,
+                (long long)fe, fe / nf, bit_err / (nf * q.info_bits), layers / (nf * q.mb), cycles / (nf * iter_cycles),
+                (long long)undet, (long long)nfail, ch.describe().c_str());
     std::fflush(stdout);
   }
   if (!use_float) std::cout << "\n" << hw_report(q, fcfg, a.real("fclk", 200), a.real("avg-iter", 3.0));

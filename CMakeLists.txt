@@ -8,6 +8,11 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 add_compile_options(-Wall -Wextra)
+# Optional target ISA, e.g. -DQCLDPC_MARCH=x86-64-v3 (AVX2) or native.
+set(QCLDPC_MARCH "" CACHE STRING "value for -march (empty = compiler default)")
+if(QCLDPC_MARCH)
+  add_compile_options(-march=${QCLDPC_MARCH})
+endif()
 
 find_package(Threads REQUIRED)
 

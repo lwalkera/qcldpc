@@ -17,6 +17,18 @@ cmake -S . -B build && cmake --build build -j && ./build/qcldpc_tests
 ./build/qcldpc vectors --out vectors_soft --channel awgn   # 3-bit soft-read vectors
 ```
 
+Windows x64 build (cross-compiled with MinGW-w64, static, no DLLs):
+
+```
+cmake -S . -B build-win -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake [-DQCLDPC_MARCH=x86-64-v3]
+cmake --build build-win -j      # build-win/qcldpc.exe, build-win/qcldpc_tests.exe
+```
+
+`scripts/run_floor.bat` runs the self-test and the error-floor campaign on
+Windows. For long runs, `sim --log-failures FILE` appends a CSV row per failed
+frame (reproducible from sim_seed, frame and point), and `--progress SEC`
+prints a status line.
+
 Parameters: `--info-bytes`, `--cw-bytes` / `--parity-bytes` / `--rate`, `--z`
 (circulant size), `--dv` (info column weight), `--seed`; decoder `--nh`
 (parallel lanes), `--ch-bits/--app-bits/--c2v-bits`, `--norm N/S` or

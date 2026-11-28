@@ -76,6 +76,7 @@ FixedDecoder::FixedDecoder(const QcCode& code, const FixedConfig& cfg) : code_(c
   lidx_.assign(cfg.nh, 0);
   lsp_.assign(cfg.nh, 0);
   lpar_.assign(cfg.nh, 0);
+  for (auto* v : {&ln_L_, &ln_A_, &ln_r1_, &ln_r2_, &ln_ri_, &ln_rs_}) v->assign(cfg.nh, 0);
   in_llr_.assign(code.n_tx(), 0);
   cfg.schedule.validate(code, cfg.nh);
   const Schedule sch = cfg.schedule.empty() ? Schedule::natural(code, cfg.nh) : cfg.schedule;
@@ -130,7 +131,7 @@ DecodeResult FixedDecoder::decode(const int8_t* llr, std::vector<uint8_t>& hard)
         v = llr[t];
         if (v > ch_max_ || v < -ch_max_) throw std::runtime_error("channel LLR exceeds ch_bits");
       }
-      app_[size_t(j / G_) * wpb_ + size_t(c) * G_ + (j % G_)] = int16_t(v);
+      app_[(size_t(c) * G_ + (j % G_)) * cfg_.nh + size_t(j / G_)] = int16_t(v);
     }
   std::fill(m1_.begin(), m1_.end(), 0);
   std::fill(m2_.begin(), m2_.end(), 0);
@@ -156,7 +157,7 @@ DecodeResult FixedDecoder::decode(const int8_t* llr, std::vector<uint8_t>& hard)
   hard.resize(q.n_full());
   for (int c = 0; c < q.nb; ++c)
     for (int j = 0; j < z; ++j)
-      hard[size_t(c) * z + j] = app_[size_t(j / G_) * wpb_ + size_t(c) * G_ + (j % G_)] < 0;
+      hard[size_t(c) * z + j] = app_[(size_t(c) * G_ + (j % G_)) * cfg_.nh + size_t(j / G_)] < 0;
   return res;
 }
 
@@ -175,7 +176,7 @@ void FixedDecoder::et_init() {
     for (const Edge& e : q.layers[l])
       for (int i = 0; i < z; ++i) {
         const int j = (i + e.shift) % z;
-        syn_[size_t(l) * z + i] ^= uint8_t(app_[size_t(j / G_) * wpb_ + size_t(e.col) * G_ + (j % G_)] < 0);
+        syn_[size_t(l) * z + i] ^= uint8_t(app_[(size_t(e.col) * G_ + (j % G_)) * cfg_.nh + size_t(j / G_)] < 0);
       }
   unsat_ = 0;
   for (uint8_t s : syn_) unsat_ += s;
@@ -188,7 +189,7 @@ bool FixedDecoder::layer_satisfied(int l) const {
     uint8_t par = 0;
     for (const Edge& e : q.layers[l]) {
       const int j = (i + e.shift) % z;
-      par ^= uint8_t(app_[size_t(j / G_) * wpb_ + size_t(e.col) * G_ + (j % G_)] < 0);
+      par ^= uint8_t(app_[(size_t(e.col) * G_ + (j % G_)) * cfg_.nh + size_t(j / G_)] < 0);
     }
     if (par) return false;
   }
@@ -264,6 +265,9 @@ bool FixedDecoder::et_after_layer(int l, bool clean, DecodeResult& res) {
 }
 
 bool FixedDecoder::process_layer(int l) {
+  // Bit-exact model of one layer. Lane arrays are contiguous and the lane loops
+  // are branchless so the compiler can vectorise them; the arithmetic is the
+  // RTL's (see decoder.hpp).
   const QcCode& q = code_;
   const int z = q.z, nh = cfg_.nh, G = G_;
   const auto& E = lay_[l];
@@ -272,89 +276,118 @@ bool FixedDecoder::process_layer(int l) {
   bool clean = true;
   layer_wok_ = true;
   const bool track_flips = cfg_.et_mode != EtMode::Sweep;
+  const int amax = app_max_, mmax = mag_max_;
+  int16_t* Lb = ln_L_.data();
+  int16_t* Ab = ln_A_.data();
+  int16_t *r1 = ln_r1_.data(), *r2 = ln_r2_.data(), *ri = ln_ri_.data(), *rs = ln_rs_.data();
+  int16_t *m1 = lm1_.data(), *m2 = lm2_.data(), *mi = lidx_.data(), *ms = lsp_.data(), *mp = lpar_.data();
+  int16_t* wp = wpar_.data();
 
   for (int k = 0; k < G; ++k) {
     const int g = (gstart_[l] + k) % G;
-    const size_t row0 = size_t(l) * z + g;  // row of lane t = row0 + t*G
-    for (int t = 0; t < nh; ++t) {
-      lm1_[t] = lm2_[t] = 1 << 20;
-      lidx_[t] = 0;
-      lsp_[t] = 0;
-      lpar_[t] = 0;
+    const size_t row0 = (size_t(l) * G + g) * nh;  // storage index of lane t = row0 + t (row l*z + g + t*G)
+    for (int t = 0; t < nh; ++t) {  // old compressed C2V record of each lane
+      r1[t] = m1_[row0 + t];
+      r2[t] = m2_[row0 + t];
+      ri[t] = int16_t(idx_[row0 + t]);
+      rs[t] = sp_[row0 + t];
+      m1[t] = m2[t] = 0x7fff;
+      mi[t] = ms[t] = mp[t] = 0;
     }
     // ---- phase 1: read APP, subtract old C2V, run min tracking ----
     for (int e = 0; e < dc; ++e) {
       const int u = (g + E[e].shift) % z;
       const int rot = u / G;
       const size_t addr = size_t(E[e].col) * G + (u % G);
-      uint8_t* sg = &sign_[size_t(eoff + e) * z + g];
+      const int16_t* w = &app_[addr * nh];  // bank b at w[b]; lane t reads bank (rot + t) mod nh
+      std::copy(w + rot, w + nh, Lb);
+      std::copy(w, w + rot, Lb + (nh - rot));
+      uint8_t* sg = &sign_[(size_t(eoff + e) * G + g) * nh];
+      int16_t* qe = &q_[size_t(e) * nh];
+      uint8_t* he = &hd_[size_t(e) * nh];
+      const int16_t ee = int16_t(e);
       for (int t = 0; t < nh; ++t) {
-        int bank = rot + t;
-        if (bank >= nh) bank -= nh;
-        const int L = app_[size_t(bank) * wpb_ + addr];
-        const size_t row = row0 + size_t(t) * G;
-        int R = (idx_[row] == e) ? m2_[row] : m1_[row];
-        if (sp_[row] ^ sg[size_t(t) * G]) R = -R;
-        const int Q = sat_app(L - R);
-        q_[size_t(e) * nh + t] = int16_t(Q);
-        hd_[size_t(e) * nh + t] = L < 0;
-        const uint8_t s = Q < 0;
+        const int L = Lb[t];
+        int R = ri[t] == ee ? r2[t] : r1[t];
+        R = (rs[t] ^ sg[t]) ? -R : R;
+        int Q = L - R;
+        Q = Q > amax ? amax : (Q < -amax ? -amax : Q);
+        qe[t] = int16_t(Q);
+        he[t] = uint8_t(L < 0);
+        const int s = Q < 0;
         int mag = s ? -Q : Q;
-        if (mag > mag_max_) mag = mag_max_;
-        if (mag < lm1_[t]) {
-          lm2_[t] = lm1_[t];
-          lm1_[t] = mag;
-          lidx_[t] = e;
-        } else if (mag < lm2_[t]) {
-          lm2_[t] = mag;
-        }
-        lsp_[t] ^= s;
-        lpar_[t] ^= uint8_t(L < 0);
-        sg[size_t(t) * G] = s;  // new sign overwrites old (already consumed)
+        mag = mag > mmax ? mmax : mag;
+        const int a1 = m1[t], a2 = m2[t];
+        const bool lt1 = mag < a1;  // strict: the first minimum wins
+        m2[t] = int16_t(lt1 ? a1 : (mag < a2 ? mag : a2));
+        m1[t] = int16_t(lt1 ? mag : a1);
+        mi[t] = lt1 ? ee : mi[t];
+        ms[t] = int16_t(ms[t] ^ s);
+        mp[t] = int16_t(mp[t] ^ (L < 0));
+        sg[t] = uint8_t(s);  // new sign overwrites old (already consumed)
       }
     }
-    // ---- commit new compressed C2V state ----
+    // ---- commit new compressed C2V state (the lane record arrays now hold it) ----
+    int par_any = 0;
     for (int t = 0; t < nh; ++t) {
-      const size_t row = row0 + size_t(t) * G;
-      m1_[row] = uint8_t(adjust(lm1_[t]));
-      m2_[row] = uint8_t(adjust(lm2_[t]));
-      idx_[row] = uint16_t(lidx_[t]);
-      sp_[row] = lsp_[t];
-      if (lpar_[t]) clean = false;
-      if (obs_) ob_m1_[t] = m1_[row], ob_m2_[t] = m2_[row], ob_idx_[t] = idx_[row], ob_sp_[t] = sp_[row];
+      const size_t row = row0 + size_t(t);
+      r1[t] = int16_t(adjust(m1[t]));
+      r2[t] = int16_t(adjust(m2[t]));
+      ri[t] = mi[t];
+      rs[t] = ms[t];
+      m1_[row] = uint8_t(r1[t]);
+      m2_[row] = uint8_t(r2[t]);
+      idx_[row] = uint16_t(ri[t]);
+      sp_[row] = uint8_t(rs[t]);
+      par_any |= mp[t];
     }
-    if (obs_) obs_->c2v_write(l, k, g, ob_m1_.data(), ob_m2_.data(), ob_idx_.data(), ob_sp_.data());
+    if (par_any) clean = false;
+    if (obs_) {
+      for (int t = 0; t < nh; ++t)
+        ob_m1_[t] = uint8_t(r1[t]), ob_m2_[t] = uint8_t(r2[t]), ob_idx_[t] = uint16_t(ri[t]), ob_sp_[t] = uint8_t(rs[t]);
+      obs_->c2v_write(l, k, g, ob_m1_.data(), ob_m2_.data(), ob_idx_.data(), ob_sp_.data());
+    }
     // ---- phase 2: APP = Q + R_new, write back ----
-    std::fill(wpar_.begin(), wpar_.end(), 0);
+    std::fill(wpar_.begin(), wpar_.end(), int16_t(0));
     for (int e = 0; e < dc; ++e) {
       const int u = (g + E[e].shift) % z;
       const int rot = u / G;
       const size_t addr = size_t(E[e].col) * G + (u % G);
-      const uint8_t* sg = &sign_[size_t(eoff + e) * z + g];
+      const uint8_t* sg = &sign_[(size_t(eoff + e) * G + g) * nh];
+      const int16_t* qe = &q_[size_t(e) * nh];
+      const uint8_t* he = &hd_[size_t(e) * nh];
+      const int16_t ee = int16_t(e);
+      int any_flip = 0;
       for (int t = 0; t < nh; ++t) {
-        const size_t row = row0 + size_t(t) * G;
-        int R = (idx_[row] == e) ? m2_[row] : m1_[row];
-        if (sp_[row] ^ sg[size_t(t) * G]) R = -R;
-        const int A = sat_app(q_[size_t(e) * nh + t] + R);
-        const bool flip = uint8_t(A < 0) != hd_[size_t(e) * nh + t];
-        int bank = rot + t;
-        if (bank >= nh) bank -= nh;
-        if (flip) {
-          clean = false;
-          if (track_flips) {
-            const int c = E[e].col;
-            if (!col_flip_[c]) col_flip_[c] = 1, flip_cols_.push_back(c);
-            if (cfg_.et_mode == EtMode::Syndrome) flip_bits_.push_back(c * z + bank * G + int(u % G));
-          }
-        }
-        wpar_[t] ^= uint8_t(A < 0);
-        app_[size_t(bank) * wpb_ + addr] = int16_t(A);
-        if (obs_) ob_app_[bank] = int16_t(A);
+        int R = ri[t] == ee ? r2[t] : r1[t];
+        R = (rs[t] ^ sg[t]) ? -R : R;
+        int A = qe[t] + R;
+        A = A > amax ? amax : (A < -amax ? -amax : A);
+        Ab[t] = int16_t(A);
+        const int neg = A < 0;
+        any_flip |= neg ^ he[t];
+        wp[t] = int16_t(wp[t] ^ neg);
       }
-      if (obs_) obs_->app_write(l, k, e, int(addr), ob_app_.data());
+      int16_t* w = &app_[addr * nh];
+      std::copy(Ab, Ab + (nh - rot), w + rot);
+      std::copy(Ab + (nh - rot), Ab + nh, w);
+      if (any_flip) {
+        clean = false;
+        if (track_flips) {
+          const int c = E[e].col;
+          if (!col_flip_[c]) col_flip_[c] = 1, flip_cols_.push_back(c);
+          if (cfg_.et_mode == EtMode::Syndrome)
+            for (int t = 0; t < nh; ++t)
+              if (uint8_t(Ab[t] < 0) != he[t]) {
+                const int bank = (rot + t) % nh;
+                flip_bits_.push_back(c * z + bank * G + int(u % G));
+              }
+        }
+      }
+      if (obs_) obs_->app_write(l, k, e, int(addr), w);
     }
     for (int t = 0; t < nh; ++t)
-      if (wpar_[t]) layer_wok_ = false;
+      if (wp[t]) layer_wok_ = false;
   }
   return clean;
 }

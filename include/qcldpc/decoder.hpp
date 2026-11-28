@@ -151,8 +151,10 @@ class FixedDecoder {
   std::vector<int8_t> in_llr_;               // LUT output for decode_read
   std::vector<int16_t> q_;                   // Q FIFO [e][lane]
   std::vector<uint8_t> hd_;                  // APP sign at read [e][lane]
-  std::vector<int> lm1_, lm2_, lidx_;        // lane running state
-  std::vector<uint8_t> lsp_, lpar_;
+  std::vector<int16_t> lm1_, lm2_, lidx_;    // lane running state
+  std::vector<int16_t> lsp_, lpar_;
+  std::vector<int16_t> ln_L_, ln_A_;         // rotated APP word (lane order)
+  std::vector<int16_t> ln_r1_, ln_r2_, ln_ri_, ln_rs_;  // C2V record per lane (old, then new)
   DecodeObserver* obs_ = nullptr;
   // early-termination state
   std::vector<std::vector<std::pair<int, int>>> col_edges_;  // per block column: (layer, shift)
@@ -170,7 +172,7 @@ class FixedDecoder {
   bool check_armed_ = false;                 // FlagsCheck
   std::vector<int> chk_layers_;
   std::vector<char> chk_pass_;
-  std::vector<uint8_t> wpar_;                // per-lane write-time parity
+  std::vector<int16_t> wpar_;                // per-lane write-time parity
   std::vector<int16_t> ob_app_;              // observer buffers
   std::vector<uint8_t> ob_m1_, ob_m2_, ob_sp_;
   std::vector<uint16_t> ob_idx_;
