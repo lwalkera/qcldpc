@@ -24,6 +24,14 @@ std::vector<int> default_llr_lut(int read_bits, int ch_bits) {
   if (read_bits < 1 || read_bits > 4) throw std::runtime_error("read_bits must be 1..4");
   const int n = 1 << read_bits, m = (1 << (ch_bits - 1)) - 1;
   std::vector<int> lut(n);
+  if (read_bits == 3) {  // tuned shape: weakest level 2/15 of max, not linear
+    const double shape[4] = {15, 10, 6, 2};
+    for (int p = 0; p < 4; ++p) {
+      lut[p] = std::max(1, int(std::lround(m * shape[p] / 15.0)));
+      lut[n - 1 - p] = -lut[p];
+    }
+    return lut;
+  }
   for (int p = 0; p < n; ++p) lut[p] = int(std::lround(double(m) * (n - 1 - 2 * p) / (n - 1)));
   return lut;
 }
@@ -141,7 +149,8 @@ DecodeResult FixedDecoder::decode(const int8_t* llr, std::vector<uint8_t>& hard)
 
   DecodeResult res;
   et_init();
-  for (int it = 0; it < cfg_.max_iter && !res.converged; ++it) {
+  const int limit = cfg_.iter_limit();
+  for (int it = 0; it < limit && !res.converged; ++it) {
     for (int l = 0; l < q.mb; ++l) {
       const bool clean = process_layer(l);
       const bool done = et_after_layer(l, clean, res);
@@ -602,11 +611,13 @@ std::string hw_report(const QcCode& q, const FixedConfig& cfg, double fclk_mhz, 
   os << "  info throughput @" << fclk_mhz << " MHz : ";
   os.precision(1);
   os << tput(cyc_ideal, avg_iter) << " .. " << tput(cyc_drain, avg_iter) << " MB/s at " << avg_iter
-     << " avg iterations; " << tput(cyc_ideal, cfg.max_iter) << " MB/s worst case (" << cfg.max_iter << " it)\n";
+     << " avg iterations; " << tput(cyc_ideal, cfg.iter_limit()) << " MB/s worst case (" << cfg.iter_limit()
+     << " it)\n";
   if (sched) {
     os << "  scheduled pipeline        : " << sched->summary() << "\n"
        << "  scheduled throughput      : " << tput(sched->cycles_per_iter, avg_iter) << " MB/s at " << avg_iter
-       << " avg iterations, " << tput(sched->cycles_per_iter, cfg.max_iter) << " MB/s at " << cfg.max_iter << " it\n";
+       << " avg iterations, " << tput(sched->cycles_per_iter, cfg.iter_limit()) << " MB/s at " << cfg.iter_limit()
+       << " it\n";
   }
   return os.str();
 }

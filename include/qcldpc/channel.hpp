@@ -33,7 +33,7 @@ struct ChannelConfig {
   int read_bits = 1;         // bits per read pattern (BSC: 1; AWGN: 0 = unquantised)
   int ch_bits = 5;           // integer LLR width (signed) for matched_lut()
   int hard_llr = 0;          // BSC matched-LUT magnitude (0 => 2^(ch_bits-1)-1)
-  double step_sigma = 0.5;   // AWGN soft-read threshold spacing in units of sigma
+  double step_sigma = 0.4;   // AWGN soft-read threshold spacing in units of sigma (0.4: README "Soft read")
   double llr_scale = 0.0;    // AWGN override of matched-LUT integer scale (0 = auto)
 };
 

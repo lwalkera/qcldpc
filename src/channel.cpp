@@ -82,9 +82,9 @@ std::string Channel::describe() const {
     else os << " unquantised";
   }
   if (!lut_q_.empty()) {
-    os << " matched LUT[";
+    os << " (matched-LUT reference [";
     for (size_t i = 0; i < lut_q_.size(); ++i) os << (i ? "," : "") << lut_q_[i];
-    os << "]";
+    os << "])";
   }
   return os.str();
 }

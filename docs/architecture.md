@@ -289,7 +289,7 @@ stateDiagram-v2
     Check --> Decoding: drain, read-only parity of unverified layers<br/>passing ones become verified
     Decoding --> Converged: all 57 flags set
     Check --> Converged: all 57 flags set
-    Decoding --> PostProcess: iteration limit (30)
+    Decoding --> PostProcess: iteration limit (30 hard / 50 soft)
     PostProcess --> Converged: chain fix gives zero syndrome
     PostProcess --> Failed: otherwise
     Converged --> [*]
@@ -333,6 +333,11 @@ for a soft read. Pattern 0 is the most confident '0', and the MSB is the
 hard-read bit. `llr_lut[pattern]` (2 or 8 entries, ±15) is a set of run-time
 CSRs. Entries may be asymmetric or 0 (erasure). Any device encoding of hard
 and soft bits is a permutation of the LUT.
+
+The defaults are ±15 for a hard read, and 15,10,6,2,−2,−6,−10,−15 for a 3-bit
+read with the read thresholds 0.4σ apart (section 6.6). The iteration limit
+is a run-time register set per read: 30 for hard reads, 50 for soft
+re-reads.
 
 ---
 
@@ -390,7 +395,9 @@ early-termination check passes. Two sources:
 | 200 MHz | 7.5 | ≈ 0.71% | ≈ 0.69% |
 
 The rare page that runs all 30 iterations takes about 4× the per-page budget,
-so the controller needs an input queue of a few pages.
+so the controller needs an input queue of a few pages. A soft re-read that
+runs to its 50-iteration limit takes about 7×, but soft re-reads are rare
+retries that already cost a NAND re-read.
 
 ---
 
@@ -418,9 +425,11 @@ Current code (distinct shifts), max 30 iterations, chain fix:
 | **hard, 5/9/7 (default)** | 0.75% | 173 217 | 200 | 1.2e-3 |
 | hard, 4/8/6 | 0.70% | 300 000 | 1 | 3.3e-6 |
 | hard, 4/8/6 | 0.75% | 22 226 | 201 | 9.0e-3 |
-| **3-bit soft, 5/9/7, fixed LUT 15,11,6,2** | 1.48%, 1.57%, 1.67% | 300 000 each | 0 | < 1e-5 |
-| **3-bit soft, 5/9/7, fixed LUT 15,11,6,2** | 1.77% | 1 500 | 0 | < 2e-3 |
-| **3-bit soft, 5/9/7, fixed LUT 15,11,6,2** | 1.88% | 193 | 41 | 0.21 |
+| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.72%, 1.77% | 300 000 each | 0 | < 1e-5 |
+| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.83% | 212 454 | 200 | 9.4e-4 |
+| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.88% | 2 922 | 202 | 6.9e-2 |
+| 3-bit soft, 5/9/7, 0.5σ, 15,11,6,2 (previous) | 1.48%, 1.57%, 1.67% | 300 000 each | 0 | < 1e-5 |
+| 3-bit soft, 5/9/7, 0.5σ, 15,11,6,2 (previous) | 1.77% / 1.83% | 300 000 / 18 342 | 6 / 200 | 2e-5 / 1.1e-2 |
 
 Previous code (c078fa0), same settings unless noted:
 
@@ -435,13 +444,13 @@ Previous code (c078fa0), same settings unless noted:
 
 * **Steep waterfall:** with the default 5/9/7 widths, a hard read goes from no
   errors in 10⁶ frames at 0.65% to 1 in 10⁶ at 0.70% and 1.2e-3 at 0.75%.
-* **Soft read reaches about 2.5× further:** a 3-bit soft read had no errors
-  in 300 000 frames up to 1.67% raw BER and none in 1 500 at 1.77%. It
-  fails at 1.88%.
-* **5/9/7 matters even more for soft reads:** the 5-bit LUT (15,11,6,2)
-  resolves the soft levels more finely than 4-bit (7,5,3,1). At 1.67% the
-  soft read went from FER 1.8e-2 at 15.4 iterations to no errors at 6.9
-  iterations.
+* **Soft read reaches about 2.6× further:** with the default settings, a
+  3-bit soft read had no errors in 300 000 frames up to 1.77% raw BER, and
+  FER 9.4e-4 at 1.83% with max 30 iterations. That falls to 4.0e-4 at the
+  soft default of 50 (section 6.6).
+* **5/9/7 matters even more for soft reads:** the 5-bit LUT resolves the soft
+  levels more finely than 4-bit (7,5,3,1). At 1.67% the soft read went from
+  FER 1.8e-2 at 15.4 iterations (4/8/6) to no errors at 6.9 iterations.
 * **At the hard-read edge** the wider widths cut FER about 7×, and beat the
   float reference, whose α is not tuned.
 * **The current code matches the previous one:** 1.2e-3 against 1.3e-3 at
@@ -548,6 +557,58 @@ The same frames with higher limits:
 Only failing frames run longer, so average throughput is unchanged; section
 5.2 covers the latency cost.
 
+### 6.6 Soft read: threshold spacing, LUT and iteration limit
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="figures/soft_read-dark.svg">
+  <img alt="3-bit soft read FER against raw BER for four threshold-spacing and LUT settings: the three tuned settings coincide, about 12 times below the previous 0.5 sigma, 15,11,6,2 setting at 1.83 percent" src="figures/soft_read-light.svg">
+</picture>
+
+A 3-bit read sorts each cell into 8 levels using 7 read thresholds, spaced
+`--step` σ apart around the hard threshold in the AWGN model. The LUT maps
+each level to an LLR. Both matter a lot, and they interact.
+
+**Local screening** (300 frames per configuration, same frames):
+* With the LUT fixed at 15,11,6,2 and 1.83% raw BER: 0.4σ spacing failed no
+  frames and 0.5σ failed 0.3%. 0.3σ and 0.6σ failed about 25%, and 0.75σ
+  almost every frame.
+* The weakest LUT level must be 2: 15,11,6,1 failed 37%.
+* Scaled-down tables (12,8,4,1 or 10,7,4,1) and stronger shapes
+  (15,12,8,4 or 15,13,9,4) failed 47–79%.
+* The channel-matched LUT (15,9,5,2 at 0.5σ) was 7× worse than the tuned
+  linear one. Normalised min-sum doesn't use LLRs the way exact belief
+  propagation would.
+
+**Windows campaign** (max 30 iterations, up to 300 000 frames per point, the
+same frames for every configuration):
+
+| Raw BER | 0.5σ, 15,11,6,2 (previous) | **0.4σ, 15,10,6,2 (default)** | 0.4σ, 15,9,5,2 | 0.35σ, 15,8,5,2 |
+|---|---|---|---|---|
+| 1.94% | 0.85 | 0.52 | 0.54 | 0.49 |
+| 1.88% | 0.25 | 0.069 | 0.073 | 0.059 |
+| 1.83% | 1.1e-2 | **9.4e-4** | 8.8e-4 | 8.9e-4 |
+| 1.77% | 2e-5 | **0 / 300 000** | 0 / 300 000 | 0 / 300 000 |
+| 1.72% | 0 / 300 000 | 0 / 300 000 | 0 / 300 000 | 0 / 300 000 |
+| avg iterations at 1.77% | 9.5 | 8.6 | 8.6 | 8.6 |
+
+* **The three tuned settings are equivalent,** within about ±7% sampling
+  noise. Each has about 12× fewer failures than the previous setting at 1.83%
+  raw BER, and needs 10% fewer iterations.
+* **The default, 0.4σ with 15,10,6,2, is the centre of that region.**
+* **No floor:** no frame converged to a wrong codeword. The failures with
+  small residuals were all still converging at the limit.
+
+Re-decoding all 201 default-setting failures at 1.83% with higher limits:
+
+| Max iterations | 30 | 40 | **50 (soft default)** |
+|---|---|---|---|
+| Failures left | 201 | 113 | 86 |
+| FER at 1.83% | 9.4e-4 | 5.3e-4 | 4.0e-4 |
+
+These values come from the AWGN model of cell voltages. On a device, the
+threshold spacing and the LUT must be calibrated together. The results above
+give a starting point and show how sensitive the decoder is to the choice.
+
 ---
 
 ## 7. Bit-exact contract for the RTL
@@ -569,7 +630,9 @@ The contract has six parts:
    order. The schedule guarantees this without hazard logic for pipeline
    latency ≤ `MAX_HAZARD_FREE_LATENCY` (35).
 5. **Early termination.** `flags + check` exactly as in section 4.5 (K = 4,
-   check runs after the following layer). It sets how many layers run.
+   check runs after the following layer), with the read mode's iteration
+   limit (`MAX_ITER` in `vectors_pkg.sv`: 30 for hard, 50 for soft). It sets
+   how many layers run.
 6. **Post-processing.** `chain_fix` exactly as in section 4.6, including the
    candidate order (no flip, then the column-kb bits in unsatisfied-row
    order) and the 0 → −1 rule.
@@ -583,7 +646,7 @@ The contract has six parts:
 | A1 | Page = 18 352 B, one codeword, 16 384 B data + 144 B metadata | User requirement. Code size, rate. |
 | A2 | Hard read is the normal path; soft read (3 bits per bit) is a retry | NAND practice. Throughput is sized for hard reads. |
 | A3 | Hard-read errors are symmetric and independent (BSC) | Real NAND errors are asymmetric (0→1 vs 1→0) and data/position dependent. The LUT can take asymmetric values, but no asymmetric channel has been simulated. |
-| A4 | Soft reads behave like 8-level quantised AWGN at 0.5σ threshold spacing | A proxy for cell-voltage distributions. Real read-threshold placement and LUT values must be calibrated per device and lifetime. |
+| A4 | Soft reads behave like 8-level quantised AWGN at 0.4σ threshold spacing | A proxy for cell-voltage distributions. Results are very sensitive to spacing and LUT (section 6.6), so real read-threshold placement and LUT values must be calibrated together, per device and lifetime. |
 | A5 | 400 Mbit/s sustained user data, averaged over pages | USB 2. Slow pages are absorbed by an input queue. |
 | A6 | AMD 7-series at 200 MHz (150–180 MHz on Artix-7 -1) | User target. Clock is an estimate until synthesis. |
 | A7 | Simple dual-port block RAM, one read and one write per clock, write visible to a read 1 clock later | 7-series RAMB36/18 SDP. |
@@ -613,16 +676,17 @@ The contract has six parts:
 | Early termination | Per-layer flags + read-only check pass | 57 clean layers in a row; full syndrome memory | Saves 0.65–0.85 iterations per page for 57 flags and a small FSM. A full syndrome would save only 0.1–0.35 more, for a 14.6 kbit, 4-port memory. |
 | Iteration limit | 30 | 20; 40–60 | Cuts FER at RBER 0.7% about 5×, with no change in average throughput. Beyond 30 the gains are small and the worst-case latency grows. |
 | Input | Read pattern → run-time LUT | Fixed LLR mapping; LLRs from the controller | One interface for hard and soft reads. LUT values can be tuned per device and lifetime, asymmetric or with erasures. |
+| Soft-read settings | Thresholds 0.4σ apart, LUT 15,10,6,2, tuned by simulation | Channel-matched LUT; linear 15,11,6,2 at 0.5σ | About 12× fewer failures at the soft-read edge than the previous setting. The matched LUT is worse with min-sum. |
+| Iteration limit per read mode | 30 hard, 50 soft (run-time register) | One limit for both | Soft reads are rare retries; 50 iterations cut their failures about 2.3× at the edge. |
 | Error-floor handling | Fix structure in code and decoder; measure by importance sampling | Bit-flipping first pass; larger codes | Each measured mechanism has a targeted, cheap fix. A bit-flipping pass could not beat the oracle's 1.4 iterations at low RBER. |
 
 ---
 
 ## 10. Open items and risks
 
-* **Soft-read operating point.** The 5/9/7 soft-read waterfall lies between
-  1.77% (0 in 1 500) and 1.88% (FER 0.21) raw BER. That needs a deeper run,
-  and so does the LUT choice: the matched LUT is 15,9,5,2, the fixed one
-  15,11,6,2.
+* **Soft-read calibration on a device.** The defaults (0.4σ, 15,10,6,2) are
+  tuned on the AWGN model. Real threshold placement and LUT values need
+  characterisation data. Section 6.6 shows how sensitive both are.
 * **RTL.** Encoder first, then decoder: lanes, rotators, memories, schedule
   control, early-termination FSM, chain-fix FSM. Verification against
   `qcldpc vectors` in Verilator.

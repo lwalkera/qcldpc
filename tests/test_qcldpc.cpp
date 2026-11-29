@@ -194,7 +194,13 @@ static void test_llr_lut(const QcCode& q) {
   CHECK(default_llr_lut(1, 4) == std::vector<int>({7, -7}));
   CHECK(default_llr_lut(3, 4) == std::vector<int>({7, 5, 3, 1, -1, -3, -5, -7}));
   CHECK(parse_llr_lut("3,-2,0") == std::vector<int>({3, -2, 0}));
-  CHECK(default_llr_lut(3, 5) == std::vector<int>({15, 11, 6, 2, -2, -6, -11, -15}));  // default widths
+  CHECK(default_llr_lut(3, 5) == std::vector<int>({15, 10, 6, 2, -2, -6, -10, -15}));  // tuned, default widths
+  {  // iteration limit follows the read mode
+    FixedConfig hard, soft;
+    soft.read_bits = 3;
+    CHECK(hard.iter_limit() == hard.max_iter && soft.iter_limit() == soft.max_iter_soft);
+    CHECK(hard.max_iter == 30 && soft.max_iter_soft == 50);
+  }
   FixedConfig bad;
   bad.ch_bits = 4;
   bad.app_bits = 8;

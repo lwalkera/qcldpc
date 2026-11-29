@@ -75,9 +75,10 @@ shortened (fixed to 0, not stored, and loaded as +max LLR in the decoder).
   2^k−1 the most confident '1', so the MSB is the hard-read bit. A device
   that delivers hard bit + soft bits in another order only needs the LUT
   permuted to match. Entries may be asymmetric (NAND 0→1 and 1→0 error rates
-  differ) or 0 (erasure). In `sim`, without `--llr-lut` the LUT is matched to
-  the channel at each point. With `--llr-lut` it stays fixed, as it would in
-  a real controller.
+  differ) or 0 (erasure). `sim` and `replay` use the decoder's default LUT,
+  fixed as a real controller's would be: ±15 for a hard read, and the tuned
+  15,10,6,2 for a 3-bit read (see *Soft read*). `--llr-lut` sets another,
+  and `--matched-lut` recomputes the channel-matched LUT at each point.
 
 Most of the logic saving comes from the partial-parallel memory organisation
 of Zhang et al. (arXiv 2110.07906, §III-A), applied to a plain QC-LDPC layered
@@ -169,6 +170,64 @@ iterations there. The model, vectors and RTL tables are parameterised by the
 widths, so switching only needs regenerated vectors (`qcldpc vectors
 --ch-bits 4 --app-bits 8 --c2v-bits 6`). With a 4-bit channel the default LUT
 is ±7 (hard read) or 7,5,3,1,−1,−3,−5,−7 (3-bit read).
+
+## Soft read: threshold spacing, LUT and iteration limit
+
+A 3-bit soft read sorts each cell into 8 levels using 7 read thresholds; the
+decoder maps each level to an LLR through the LUT. In the AWGN model the
+thresholds are spaced `--step` σ apart around the hard threshold. Both choices
+matter a lot, and they interact. All results below are 5/9/7, current code,
+with every configuration decoding the same frames.
+
+* **Screening** (300 frames per point): with the LUT fixed at 15,11,6,2,
+  spacing thresholds 0.4σ apart gave no failures at 1.83% raw BER, against
+  0.3% at 0.5σ. 0.3σ and 0.6σ failed about 25% and 0.75σ almost every
+  frame.
+* **The weakest LUT level must be 2.** 15,11,6,1 failed 37% where 15,11,6,2
+  failed 0.3%. A weakest level of 3, or scaling the whole table down
+  (12,8,4,1 or 10,7,4,1), is far worse too.
+* **The channel-matched LUT is not the best:** normalised min-sum doesn't use
+  LLRs the way exact belief propagation would, so the LUT is tuned by
+  simulation.
+
+**Windows campaign, max 30 iterations,** up to 300 000 frames per point:
+
+| raw BER | 0.5σ, 15,11,6,2 (previous) | **0.4σ, 15,10,6,2 (default)** | 0.4σ, 15,9,5,2 | 0.35σ, 15,8,5,2 |
+|---|---|---|---|---|
+| 1.94% | 0.85 | 0.52 | 0.54 | 0.49 |
+| 1.88% | 0.25 | 0.069 | 0.073 | 0.059 |
+| 1.83% | 1.1e-2 | **9.4e-4** | 8.8e-4 | 8.9e-4 |
+| 1.77% | 2e-5 (6 / 300 000) | **0 / 300 000** | 0 / 300 000 | 0 / 300 000 |
+| 1.72% | 0 / 300 000 | 0 / 300 000 | 0 / 300 000 | 0 / 300 000 |
+| avg iterations at 1.77% | 9.5 | 8.6 | 8.6 | 8.6 |
+
+* **The three tuned configurations are equivalent,** within the ±7% sampling
+  noise of about 200 errors each.
+* **Against the previous setting** they have about 12× fewer failures at
+  1.83% raw BER, and need about 10% fewer iterations.
+* **No floor:** no frame converged to a wrong codeword. The small-residual
+  failures were all still converging at the limit.
+
+**Iteration limit for soft reads.** Re-decoding all 201 failures at 1.83% with
+the default settings:
+
+| max iterations | 30 | 40 | **50 (soft default)** |
+|---|---|---|---|
+| failures left | 201 | 113 | 86 |
+| FER at 1.83% | 9.4e-4 | 5.3e-4 | 4.0e-4 |
+
+**Defaults:**
+* threshold spacing 0.4σ (`--step`);
+* 3-bit LUT 15,10,6,2: the tuned shape 15:10:6:2 scaled to the channel
+  width, 7,5,3,1 at 4/8/6;
+* iteration limit 50 for soft reads (`--iters-soft`) and 30 for hard reads
+  (`--iters`). In the RTL the limit should be a run-time register set per
+  read.
+
+The AWGN model only stands in for real cell-voltage distributions, so on a
+device the threshold spacing and the LUT have to be calibrated together.
+Treat these values as a starting point and as a measure of how sensitive
+the decoder is to them.
 
 ## Throughput target: 400 Mbit/s (USB 2)
 
@@ -401,7 +460,8 @@ chain fix):**
 * **Only failure at 0.70%:** frame 237932, the same frame at both widths. It
   is a waterfall frame with 1 162 raw errors, about 4σ high, stalled near
   800 codeword errors.
-* **3-bit soft read, 5/9/7, LUT 15,11,6,2:** 0 in 300 000 at 1.48%, 1.57% and
+* **3-bit soft read, 5/9/7, LUT 15,11,6,2, 0.5σ thresholds (since retuned,
+  see *Soft read*):** 0 in 300 000 at 1.48%, 1.57% and
   1.67% raw BER. A short local run found 0 in 1 500 at 1.77% and FER 0.21 at
   1.88%. At 4/8/6 the same soft read failed 1.8% of frames at 1.67%, so the
   wider widths matter far more for soft reads.

@@ -110,18 +110,38 @@ def fig_correctability(t, mode):
     # Hard read, 5/9/7 (default), current code: 0.75% 200/173 217, 0.70%
     # 1/1e6, 0 in 1e6 at 0.60/0.65%.
     series(ax, t, 1, [0.70, 0.75], [1e-6, 1.155e-3], [(0.60, 3e-6), (0.65, 3e-6)], "hard read, 5/9/7 widths (default)")
-    # 3-bit soft read, 5/9/7, fixed LUT 15,11,6,2: 1.88% 41/193; 0 in 1 500 at
-    # 1.77%; 0 in 300 000 at 1.67/1.57/1.48%.
-    series(ax, t, 2, [1.88], [0.212], [(1.48, 1e-5), (1.57, 1e-5), (1.67, 1e-5), (1.77, 2e-3)],
-           "3-bit soft read, 5/9/7, fixed LUT")
+    # 3-bit soft read, 5/9/7, default thresholds 0.4 sigma and LUT 15,10,6,2,
+    # max 30 (soft campaign): 1.94% 206/394, 1.88% 202/2 922, 1.83% 200/212 454,
+    # 0 in 300 000 at 1.77% and 1.72%.
+    series(ax, t, 2, [1.83, 1.88, 1.94], [9.41e-4, 6.91e-2, 0.523], [(1.72, 1e-5), (1.77, 1e-5)],
+           "3-bit soft read, 5/9/7 (default settings)")
     # Parity-chain floor estimate without the post-processing (importance sampling).
     series(ax, t, 3, [0.40, 0.50, 0.60], [1.1e-7, 3.1e-7, 7.1e-7], None,
-           "parity-chain floor without chain fix (estimate)")
+           "parity-chain floor, no chain fix (est.)")
     ax.plot([], [], linestyle="none", marker="v", markersize=8, markerfacecolor="none",
             markeredgecolor=t["muted"], markeredgewidth=2, label="0 errors: 95% upper bound")
-    ax.set_xlim(0.35, 1.95)
+    ax.set_xlim(0.35, 2.0)
     legend(ax, t, below=True)
     save(fig, "correctability", mode)
+
+
+def fig_soft(t, mode):
+    fig, ax = frame(t, "3-bit soft read: threshold spacing and LUT", "raw bit error rate (%)", "frame error rate",
+                    h=4.8)
+    log_axis(ax, 1e-6, 2)
+    x = [1.83, 1.88, 1.94]
+    # Soft campaign, 5/9/7, max 30, same frames for every configuration.
+    series(ax, t, 1, [1.77, 1.83, 1.88, 1.94], [2.0e-5, 1.09e-2, 0.245, 0.853], [(1.72, 1e-5)],
+           "0.5σ, 15,11,6,2 (previous default)")
+    series(ax, t, 2, x, [8.80e-4, 7.31e-2, 0.535], None, "0.4σ, 15,9,5,2")
+    series(ax, t, 3, x, [8.93e-4, 5.86e-2, 0.491], None, "0.35σ, 15,8,5,2")
+    # The default is drawn last so it stays on top where the tuned curves coincide.
+    series(ax, t, 0, x, [9.41e-4, 6.91e-2, 0.523], [(1.72, 1e-5), (1.77, 1e-5)], "0.4σ, 15,10,6,2 (default)")
+    ax.plot([], [], linestyle="none", marker="v", markersize=8, markerfacecolor="none",
+            markeredgecolor=t["muted"], markeredgewidth=2, label="0 errors in 300 000: 95% upper bound")
+    ax.set_xlim(1.69, 1.97)
+    legend(ax, t, below=True)
+    save(fig, "soft_read", mode)
 
 
 def fig_et(t, mode):
@@ -227,6 +247,6 @@ if __name__ == "__main__":
         PNG_DIR = sys.argv[sys.argv.index("--png") + 1]
         os.makedirs(PNG_DIR, exist_ok=True)
     for mode, t in THEMES.items():
-        for f in (fig_correctability, fig_et, fig_throughput, fig_maxiter, fig_chains, fig_tsearch, fig_bram):
+        for f in (fig_correctability, fig_soft, fig_et, fig_throughput, fig_maxiter, fig_chains, fig_tsearch, fig_bram):
             f(t, mode)
     print("wrote", sorted(n for n in os.listdir(OUT) if n.endswith(".svg")))

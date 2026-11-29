@@ -61,7 +61,8 @@ fixed-point decoder options
   --c2v-bits N         C2V bits incl. sign                      [7]
   --norm N/S           normalised min-sum m*N>>S                [3/2 = 0.75]
   --offset N           use offset min-sum with offset N instead of --norm
-  --iters N            max iterations                           [30]
+  --iters N            max iterations, hard read                [30]
+  --iters-soft N       max iterations, soft read (read-bits > 1) [50]
   --no-et              disable early termination
   --et RULE            early termination: sweep | flags | flags+check |
                        syndrome (oracle, not for hardware) [flags+check]
@@ -78,8 +79,10 @@ sim options
   --channel bsc|awgn                                            [bsc]
   --points a,b,c       RBER values (bsc) or Eb/N0 dB (awgn)     [0.004,0.005,0.006]
                        (awgn --read-bits 0 = unquantised, float decoder only)
-  --step S             awgn soft threshold spacing / sigma      [0.5]
-  --hard-llr N         bsc matched-LUT magnitude                [2^(ch-1)-1]
+  --step S             awgn soft threshold spacing / sigma      [0.4]
+  --hard-llr N         hard-read LUT {+N, -N}                   [2^(ch-1)-1]
+  --matched-lut        use the channel-matched LUT per point instead of the
+                       decoder default (sim, replay)
   --frames N           max frames per point                     [500]
   --log-failures FILE  append one CSV row per failed frame (reproducible
                        from sim_seed, frame and point)
@@ -173,6 +176,7 @@ FixedConfig get_fixed(const Args& a) {
     c.norm_shift = std::stoi(n.substr(pos + 1));
   }
   c.max_iter = int(a.num("iters", 30));
+  c.max_iter_soft = int(a.num("iters-soft", 50));
   c.early_term = !a.has("no-et");
   const std::string et = a.str("et", "flags+check");
   if (et == "sweep") c.et_mode = EtMode::Sweep;
@@ -185,6 +189,7 @@ FixedConfig get_fixed(const Args& a) {
   const bool awgn = a.str("channel", "bsc") == "awgn";
   c.read_bits = int(a.num("read-bits", a.num("soft-bits", awgn ? 3 : 1)));
   if (a.has("llr-lut")) c.llr_lut = parse_llr_lut(a.str("llr-lut", ""));
+  else if (a.has("hard-llr") && c.read_bits == 1) c.llr_lut = {int(a.num("hard-llr", 0)), -int(a.num("hard-llr", 0))};
   return c;
 }
 
@@ -238,7 +243,7 @@ int cmd_vectors(const Args& a) {
   vc.dec = get_fixed(a);
   const bool awgn = a.str("channel", "bsc") == "awgn";
   vc.chan.kind = awgn ? ChannelConfig::AWGN : ChannelConfig::BSC;
-  vc.chan.step_sigma = a.real("step", 0.5);
+  vc.chan.step_sigma = a.real("step", 0.4);
   vc.points = parse_list(a.str("points", awgn ? "0,4.4,4.2,4.0" : "0,0.003,0.006,0.0085"));
   vc.frames_per_point = int(a.num("frames-per-point", 1));
   vc.seed = uint64_t(a.num("vec-seed", 1));
@@ -327,7 +332,7 @@ ChannelConfig get_channel(const Args& a, const FixedConfig& f) {
   cc.ch_bits = f.ch_bits;
   cc.hard_llr = int(a.num("hard-llr", 0));
   cc.read_bits = f.read_bits;
-  cc.step_sigma = a.real("step", 0.5);
+  cc.step_sigma = a.real("step", 0.4);
   cc.llr_scale = a.real("llr-scale", 0.0);
   return cc;
 }
@@ -358,7 +363,7 @@ int cmd_replay(const Args& a) {
   const long long f = a.num("frame", 0);
   const uint64_t sim_seed = uint64_t(a.num("sim-seed", 12345));
   Channel ch(cc, pt, q.rate());
-  if (fcfg.llr_lut.empty()) fcfg.llr_lut = ch.matched_lut();  // as sim does
+  if (fcfg.llr_lut.empty() && a.has("matched-lut")) fcfg.llr_lut = ch.matched_lut();  // as sim does
   Encoder enc(q);
   std::vector<uint8_t> info, cw, tx, rd(q.n_tx()), hard;
   make_frame(q, enc, ch, pt, sim_seed, f, info, cw, tx, rd.data(), nullptr);
@@ -384,9 +389,9 @@ int cmd_replay(const Args& a) {
 
   std::printf("%5s %8s %10s %8s %6s\n", "iter", "layers", "cw_errors", "unsat", "conv");
   DecodeResult r;
-  for (int it = 1; it <= fcfg.max_iter; ++it) {
+  for (int it = 1; it <= fcfg.iter_limit(); ++it) {
     FixedConfig c = fcfg;
-    c.max_iter = it;
+    c.max_iter = c.max_iter_soft = it;
     FixedDecoder dec(q, c);
     r = dec.decode_read(rd.data(), hard);
     long cwe = 0;
@@ -430,7 +435,7 @@ int cmd_tsearch(const Args& a) {
   p.seed = uint64_t(a.num("ts-seed", 1));
   p.threads = int(a.num("threads", 0));
   std::printf("trapping-set search: %d block columns x %d trials, cluster sizes %d..%d, decoder max %d it\n", q.nb,
-              p.trials_per_col, p.min_size, p.max_size, fcfg.max_iter);
+              p.trials_per_col, p.min_size, p.max_size, fcfg.iter_limit());
   const auto t0 = std::chrono::steady_clock::now();
   const TsSearchResult r = impulse_search(q, fcfg, p);
   std::cout << r.summary();
@@ -466,7 +471,7 @@ int cmd_sim(const Args& a) {
   FloatConfig flcfg;
   flcfg.alpha = a.real("alpha", 0.8);
   flcfg.beta = a.real("beta", 0.0);
-  flcfg.max_iter = fcfg.max_iter;
+  flcfg.max_iter = fcfg.iter_limit();
   flcfg.early_term = fcfg.early_term;
   const bool use_float = a.str("decoder", "fixed") == "float";
 
@@ -478,7 +483,11 @@ int cmd_sim(const Args& a) {
   const int nthreads = int(a.num("threads", std::max(1u, std::thread::hardware_concurrency())));
   const uint64_t sim_seed = uint64_t(a.num("sim-seed", 12345));
 
-  const bool fixed_lut = !fcfg.llr_lut.empty();
+  // LUT: --llr-lut, or the decoder default (fixed, as a real controller
+  // would use); --matched-lut recomputes the channel-matched LUT per point.
+  const bool matched = a.has("matched-lut");
+  if (!matched && fcfg.llr_lut.empty()) fcfg.llr_lut = default_llr_lut(std::max(1, fcfg.read_bits), fcfg.ch_bits);
+  const bool fixed_lut = !matched;
   if (!use_float && cc.read_bits == 0) throw std::runtime_error("fixed decoder needs --read-bits >= 1");
   if (!use_float && fixed_lut) check_llr_lut(fcfg.read_bits, fcfg.ch_bits, fcfg.llr_lut);
   if (use_float) {
@@ -489,7 +498,7 @@ int cmd_sim(const Args& a) {
               << fcfg.c2v_bits << " "
               << (fcfg.norm_num ? "norm " + std::to_string(fcfg.norm_num) + "/2^" + std::to_string(fcfg.norm_shift)
                                 : "offset " + std::to_string(fcfg.offset))
-              << ", max_iter " << fcfg.max_iter << ", " << fcfg.read_bits << "-bit read, LUT ";
+              << ", max_iter " << fcfg.iter_limit() << ", " << fcfg.read_bits << "-bit read, LUT ";
     if (fixed_lut) {
       std::cout << "[";
       for (size_t i = 0; i < fcfg.llr_lut.size(); ++i) std::cout << (i ? "," : "") << fcfg.llr_lut[i];

@@ -248,7 +248,7 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
       << "  localparam int W_C2V_REC   = " << w.rec << ";\n"
       << "  localparam int W_APP_WORD  = " << w.app_word << ";\n"
       << "  localparam int W_C2V_WORD  = " << w.c2v_word << ";\n"
-      << "  localparam int MAX_ITER    = " << dc.max_iter << ";\n"
+      << "  localparam int MAX_ITER    = " << dc.iter_limit() << ";  // for this set's read mode\n"
       << "  localparam bit EARLY_TERM  = 1'b" << (dc.early_term ? 1 : 0) << ";\n"
       << "  // 0 sweep, 1 flags, 2 flags+check (decoder.hpp EtMode)\n"
       << "  localparam int ET_MODE     = " << int(dc.et_mode) << ";\n"

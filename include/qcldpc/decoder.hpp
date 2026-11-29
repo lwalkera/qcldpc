@@ -71,7 +71,10 @@ struct FixedConfig {
   int norm_num = 3;     // if > 0: normalised min-sum m' = (m * norm_num) >> norm_shift
   int norm_shift = 2;   //   default 3/4  (m - (m >> 2) in hardware)
   int offset = 1;       // used when norm_num == 0: offset min-sum m' = max(m - offset, 0)
-  int max_iter = 30;           // 30: see README "Error floor" (20 -> 30 cuts FER at RBER 0.007 about 5x)
+  int max_iter = 30;           // hard reads; 30: see README "Error floor" (20 -> 30 cuts FER at RBER 0.007 about 5x)
+  int max_iter_soft = 50;      // soft re-reads (read_bits > 1); rare retries, so latency matters less
+  // Iteration limit for this configuration's read mode (a run-time register in the RTL).
+  int iter_limit() const { return read_bits > 1 ? max_iter_soft : max_iter; }
   bool early_term = true;
   EtMode et_mode = EtMode::FlagsCheck;
   int et_check_max = 4;         // FlagsCheck trigger: max unverified layers
@@ -83,9 +86,10 @@ struct FixedConfig {
   Schedule schedule;            // edge / group order (schedule.hpp); empty => natural order
 };
 
-// Default LUT: linear and symmetric over the 2^read_bits levels, from +max
-// (pattern 0, strong '0') to -max (strong '1'). Hard read: {+max, -max};
-// 3-bit read with ch_bits 4: {7,5,3,1,-1,-3,-5,-7}.
+// Default LUT, symmetric, from +max (pattern 0, strong '0') to -max (strong
+// '1'). Hard read: {+max, -max}. 3-bit read: the shape tuned by simulation
+// (README "Soft read"), 15,10,6,2 scaled to max: {15,10,6,2,-2,-6,-10,-15}
+// at ch_bits 5, {7,5,3,1,-1,-3,-5,-7} at ch_bits 4. Other widths: linear.
 std::vector<int> default_llr_lut(int read_bits, int ch_bits);
 // Parse "a,b,c,..." into a LUT (no range checking; see check_llr_lut).
 std::vector<int> parse_llr_lut(const std::string& s);
