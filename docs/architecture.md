@@ -276,6 +276,14 @@ All saturation is symmetric, ±(2^(b−1) − 1).
   L ≤ 35, so the RTL needs no hazard or stall logic; it asserts
   `L ≤ MAX_HAZARD_FREE_LATENCY`. An independent trace checker confirms that
   every read sees the write that sequential layered decoding implies.
+* **In the RTL:** a read engine and a write engine are linked by two group
+  slots. A slot is released 5 edges before its write group ends, so reads
+  stay in lockstep with writes and L is about 7. The write engine waits for
+  early termination at each layer boundary (3 clocks; longer for a check
+  pass). The lockstep makes the read side absorb that stall instead of
+  stretching L. Measured: about 9 030–9 120 clocks per iteration, 3–4% above
+  the ideal. A simulation-only monitor checks every phase-1 read against the
+  words with pending writes.
 * **Drain cost avoided:** draining after every layer would cost
   11 314 clocks per iteration, 30% more.
 
@@ -690,10 +698,10 @@ The contract has six parts:
   characterisation data. Section 6.6 shows how sensitive both are.
 * **RTL.** The encoder and decoder are implemented and verified bit-exact in
   Verilator (`rtl/README.md`): AXI4-Stream in and out, APB3 registers, debug
-  counters. The decoder's first version processes one group at a time, about
-  20 600 clocks per iteration against 8 732 for the overlapped pipeline. The
-  next steps are the overlapped pipeline, page load and output overlapped with
-  decoding, and synthesis on the target part.
+  counters. The decoder runs the overlapped pipeline at about 9 030–9 120
+  clocks per iteration, against the ideal 8 732. Its layer-boundary bubble
+  costs 3–4% of the 400 Mbit/s margin. The next steps are page load and
+  output overlapped with decoding, and synthesis on the target part.
 * **Real channel.** Asymmetric and retention/disturb error models, and soft-
   read threshold and LUT calibration. Current error rates assume BSC/AWGN
   (A3, A4).

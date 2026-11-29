@@ -201,35 +201,52 @@ Bit-exact with `FixedDecoder`. The core implements:
 1. **Page load:** the read patterns go through a gearbox and the LLR LUT, 64
    LLRs per clock, are assembled per block column, and are written to the APP
    RAM. The shortened bits are loaded as +APP_MAX.
-2. **Pass engine:** a two-stage engine that streams one group's edges, in
-   schedule order, through the 64 lanes (`qcldpc_dec_lane`). It runs in three
-   modes:
-   * phase-1 read: Q, min tracking and new signs;
-   * phase-2 write-back;
-   * read-only row parity, for check passes and chain-fix sweeps.
+2. **Overlapped pipeline** (`docs/architecture.md` §4.4): two engines run
+   at once, each streaming one edge per clock through the 64 lanes
+   (`qcldpc_dec_lane`), linked by two group slots (Q values and new C2V
+   record).
+   * **Read engine:** phase-1 reads (Q, min tracking, new signs) of group
+     after group, across layer boundaries. It also runs read-only row-parity
+     jobs for check passes and chain-fix sweeps.
+   * **Write engine:** commits a group's C2V record and writes back its APP
+     values (phase 2), collecting the write parity and the flipped columns for
+     early termination.
+   * **Lockstep:** a slot is released 5 edges before its write group ends, so
+     the next read group starts in step with the write engine. Each group's
+     read-to-write latency stays at about 7 clocks, plus any write stall, well
+     inside the schedule's hazard-free limit (35).
+   * **Layer boundaries:** the write engine starts a layer only after early
+     termination has processed the previous one. On convergence, read-ahead is
+     discarded; it has committed nothing. A check pass reads while the next
+     layer's reads are in flight; it sees the right APP state, because that
+     layer's writes wait for it.
+   * **Hazard monitor:** in simulation only, a pending bit per APP word
+     (set by a phase-1 read, cleared by its write-back). Any read of a pending
+     word stops the run with `$fatal`.
 3. **Memories:**
    * APP RAM: 2 296 × 576 b;
    * C2V records: 228 × 64 × 19 b;
    * C2V signs: 8 732 × 64 b;
-   * Q buffer: 39 × 64 × 10 b.
+   * Q buffer: 2 slots × 39 × 64 × 10 b.
 
    Iteration 0 treats the record and sign RAMs as zero instead of clearing
    them.
 4. **Frame FSM:** load → layers, with early-termination bookkeeping and check
    passes → chain fix → output.
 
-**Status:** this first version runs one group at a time (read, commit, write)
-without read/write overlap. That is sequentially exact by construction, but
-slow, at about 20 600 clocks per iteration against 8 732 for the overlapped
-pipeline of `docs/architecture.md` §4.4. Measured:
+**Status:** bit-exact with the model. Measured (Verilator, regression
+vectors):
+* **Decode:** about 9 030–9 120 clocks per iteration on long decodes, against
+  the ideal 8 732. The difference is a 3-clock write bubble at each layer
+  boundary while early termination runs, plus the check passes. The previous
+  one-group-at-a-time version took about 20 600.
 * **Load:** 4 593 clocks for a hard read, 9 179 for a soft read.
-* **Output:** 4 652 clocks.
+* **Output:** about 4 650 clocks without back-pressure. The testbench applies
+  random back-pressure, so its reports are higher.
 
 Next:
-1. The overlapped pipeline, which the hazard-free schedule allows without
-   stall logic.
-2. Page load and output overlapped with decoding, using an input page buffer.
-3. Synthesis on the target part.
+1. Page load and output overlapped with decoding, using an input page buffer.
+2. Synthesis on the target part.
 
 ### Register map
 

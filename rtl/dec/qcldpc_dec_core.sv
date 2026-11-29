@@ -3,10 +3,21 @@
 // termination, parity-chain post-processing, input LUT. See
 // docs/architecture.md section 4 and rtl/README.md.
 //
-// This first version runs one group at a time through a two-stage pass
-// engine (phase-1 reads, record commit, phase-2 writes, then the next group):
-// no read/write overlap, so it is sequentially exact by construction. The
-// overlapped pipeline (architecture section 4.4) is a later step.
+// Overlapped pipeline (architecture section 4.4): a read engine (phase 1) and a
+// write engine (phase 2) run concurrently, linked by two group slots (Q values
+// + new C2V record). Reads stream group after group across layer boundaries;
+// the write engine follows. A slot is released 5 edges before its write group
+// ends, which keeps reads in lockstep with writes: every group's read-to-write
+// latency stays about 7 clocks plus any write stall, within
+// MAX_HAZARD_FREE_LATENCY, so every APP read sees the write that sequential
+// layered decoding implies. A simulation-only monitor checks this.
+// Bit-exact with the sequential model because:
+//  * the C2V record is committed when the write engine starts a group, so
+//    read-ahead that is discarded never commits;
+//  * the write engine starts a layer only after early termination has
+//    processed the previous one (convergence stop, check passes);
+//  * check passes are read-only and see the APP state after the previous
+//    layer: the next layer may be read meanwhile, but its writes wait.
 //
 // Frame: LOAD (read patterns -> LLR LUT -> APP RAM) -> layers with early
 // termination and read-only check passes -> chain fix if not converged ->
@@ -129,7 +140,7 @@ module qcldpc_dec_core
   logic [NH*APP_W-1:0]     app_mem [NB * G];        // all banks share an address
   logic [NH*REC_W-1:0]     rec_mem [MB * G];        // compressed C2V record per group
   logic [NH-1:0]           sgn_mem [NUM_CIRC * G];  // C2V sign per edge
-  logic [NH*(APP_W+1)-1:0] q_mem   [MAX_DEG];       // {hd, Q} per lane, one group
+  logic [NH*(APP_W+1)-1:0] q_mem   [2 * MAX_DEG];   // {hd, Q} per lane, two group slots
 
   logic                app_re, app_we;
   logic [WA-1:0]       app_raddr, app_waddr;
@@ -167,9 +178,7 @@ module qcldpc_dec_core
 
   // ================================================================ state
   typedef enum logic [5:0] {
-    S_IDLE, S_LOAD, S_LOAD_WR, S_INIT,
-    S_LAYER, S_RD_GO, S_RD_WAIT, S_COMMIT, S_WR_GO, S_WR_WAIT, S_GRP_END, S_LAYER_END,
-    S_CHK_SEL, S_CHK_GO, S_CHK_WAIT, S_CHK_DONE, S_ARM, S_NEXT, S_DEC_END,
+    S_IDLE, S_LOAD, S_LOAD_WR, S_INIT, S_RUN, S_DEC_END,
     S_CF_GO, S_CF_WAIT, S_CF_SCAN, S_CF_SORT, S_CF_CAND, S_CF_BUILD, S_CF_TOG, S_CF_PSORT,
     S_CF_PCHK, S_CF_FGEN, S_CF_FRD, S_CF_FWR, S_CF_URD, S_CF_UWR, S_CF_NEXTC, S_CF_POST,
     S_OUT_START, S_OUT_RD, S_OUT_LAST, S_OUT_BEATS, S_OUT_STATUS
@@ -215,82 +224,120 @@ module qcldpc_dec_core
   end
 
   // ================================================================ decode state
-  logic [7:0]         iter;
-  logic [W_LAYER-1:0] layer;
-  logic [WG:0]        grp_k;
+  localparam int WN = 16;               // global layer index (iteration * MB + layer)
+  logic [WN-1:0]      limit_layers;     // iter_limit * MB
   logic [15:0]        layers_done, checks;
   logic [MB-1:0]      ok, failed, clr_mask;
   logic               armed, wok, converged, rescued;
-  logic [W_LAYER-1:0] sw_layer;       // layer of a check / sweep pass
-  logic               sw_bad;
+  logic               dec_stop;         // converged by ET: stop reading, flush read-ahead
+  logic [WN-1:0]      et_n;             // layers fully processed by early termination
+  logic [W_LAYER-1:0] sw_layer;         // check / sweep layer (chain fix)
+  logic [WG:0]        grp_k;            // check / sweep group (chain fix)
 
-  // ================================================================ pass engine
-  // One group of one layer: issue edges -> stage 1 (schedule ROM data) ->
-  // stage 2 (APP / sign / Q data). Modes: RD phase 1, WR phase 2, SAT read-only
-  // row parity. pass_done pulses one cycle after the last stage-2 edge.
-  typedef enum logic [1:0] {M_RD, M_WR, M_SAT} mode_t;
-  mode_t              pmode;
-  logic               p_run, p_busy, pass_done;
+  // ================================================================ read engine
+  // Jobs: one group of one layer, mode RD (phase 1, into a slot) or SAT
+  // (read-only row parity). Stage 0 issues schedule entries, stage 1 has the
+  // schedule data and issues the APP / sign reads, stage 2 has the data.
+  // Groups chain back to back: a new job is accepted in the cycle its
+  // predecessor issues its last edge.
+  typedef enum logic {M_RD, M_SAT} mode_t;
+  logic               re_req, re_acc, re_ready;
+  mode_t              re_req_mode;
+  logic [W_LAYER-1:0] re_req_l;
+  logic [WG-1:0]      re_req_g;
+  logic               re_req_slot, re_req_fi, re_req_lastgrp, re_req_firstgrp;
+  logic [WN-1:0]      re_req_n;
+
+  logic               p_run;
   logic [W_EOFF-1:0]  p_lstart;
   logic [WE-1:0]      p_deg, p_e;
   logic [WG-1:0]      p_g;
-  logic               v1, v2;
-  logic [WE-1:0]      e1, e2;
+  logic               p_slot, p_fi;
+  mode_t              p_mode;
+  // stage 1
+  logic               v1, last1, slot1, fi1;
+  mode_t              mode1;
+  logic [WE-1:0]      e1;
+  logic [WG-1:0]      g1;
+  logic [W_EOFF-1:0]  lstart1;
   logic [W_SCHED-1:0] sd1;
+  // stage 2
+  logic               v2, last2, slot2, fi2;
+  mode_t              mode2;
+  logic [WE-1:0]      e2;
   logic [WNH-1:0]     rot2;
-  logic [WA-1:0]      addr2;
   logic [WSA-1:0]     saddr2;
-  logic [NH*(APP_W+1)-1:0] q2;
-  logic [MB-1:0]      cmask2;
   logic [NH-1:0]      sgn2;
-  logic [NH-1:0]      par_acc;        // SAT: parity of APP signs read; WR: of signs written
+  // group finish (cycle after the last stage-2 edge)
+  logic               fin, fin_slot;
+  mode_t              fin_mode;
+  logic [NH-1:0]      par_acc, sat_par;
+  logic               sat_done;
 
-  // pass start, decoded from the FSM state
-  logic               start_pass;
-  mode_t              start_mode;
-  logic [W_LAYER-1:0] start_l;
-  logic [WG-1:0]      start_g;
-  always_comb begin
-    start_pass = 1'b0;
-    start_mode = M_SAT;
-    start_l    = sw_layer;
-    start_g    = WG'(grp_k);
-    case (state)
-      S_RD_GO: begin
-        start_pass = 1'b1;
-        start_mode = M_RD;
-        start_l    = layer;
-        start_g    = gstart_rom[layer] + WG'(grp_k);
-      end
-      S_WR_GO: begin
-        start_pass = 1'b1;
-        start_mode = M_WR;
-        start_l    = layer;
-        start_g    = p_g;
-      end
-      S_CHK_GO, S_CF_GO: start_pass = 1'b1;
-      default: ;
-    endcase
-  end
+  assign re_ready = !p_run || (p_e == p_deg - WE'(1));
+  assign re_acc   = re_req && re_ready && !dec_stop;
 
   wire [W_COL-1:0]   col1   = sd1[W_SHIFT +: W_COL];
   wire               unused_last = sd1[W_SCHED-1];   // layer ends come from layer_offset.mem
-  wire [W_SHIFT-1:0] u1     = W_SHIFT'(p_g) + sd1[W_SHIFT-1:0];   // (g + s) mod Z
-  wire [WNH-1:0]     rot1   = WNH'(u1 >> WG);
+  wire [W_SHIFT-1:0] u1     = W_SHIFT'(g1) + sd1[W_SHIFT-1:0];   // (g + s) mod Z
   wire [W_SHIFT-1:0] u1_lo  = u1 & W_SHIFT'(G - 1);
+  wire [WNH-1:0]     rot1   = WNH'(u1 >> WG);
   wire [WA-1:0]      addr1  = WA'(col1) * WA'(G) + WA'(u1_lo);
-  wire [WSA-1:0]     saddr1 = (WSA'(p_lstart) + WSA'(e1)) * WSA'(G) + WSA'(p_g);
+  wire [WSA-1:0]     saddr1 = (WSA'(lstart1) + WSA'(e1)) * WSA'(G) + WSA'(g1);
 
-  // lanes
-  logic [NH*REC_W-1:0] rec_cur;       // phase 1: old record; phase 2: new record
+  // ================================================================ group slots
+  logic               slot_busy  [2];   // claimed by a read job, until its write group finishes
+  logic               slot_ready [2];   // read done, waiting for the write engine
+  logic [W_LAYER-1:0] slot_l     [2];
+  logic [WG-1:0]      slot_g     [2];
+  logic [WN-1:0]      slot_n     [2];
+  logic               slot_first [2], slot_last [2];
+  logic [NH*REC_W-1:0] rec_old   [2];   // phase 1: old record per slot
+  logic [NH*REC_W-1:0] rec_wr    [2];   // phase 2: new record per slot
+
+  // ================================================================ write engine
+  logic               w_head;           // next slot to write
+  logic               w_run;
+  logic [W_EOFF-1:0]  w_lstart;
+  logic [WE-1:0]      w_deg, w_e;
+  logic [WG-1:0]      w_g;
+  logic               w_slot, w_lastgrp;
+  logic               wv1, wlast1, wslot1, wlg1;
+  logic [WE-1:0]      we1;
+  logic [WG-1:0]      wg1;
+  logic [W_SCHED-1:0] wsd1;
+  logic               wv2, wlast2, wslot2, wlg2;
+  logic [WE-1:0]      we2;
+  logic [WNH-1:0]     wrot2;
+  logic [WA-1:0]      waddr2;
+  logic [NH*(APP_W+1)-1:0] q2;
+  logic [MB-1:0]      cmask2;
+  logic [NH-1:0]      wpar;
+  logic               wfin, wfin_last;
+  wire                et_go = wfin && wfin_last;   // a layer's writes are complete: run early termination
+  wire                wok_f = wok && !(|wpar);     // the layer's final verified flag
+
+  wire w_ok_start = slot_ready[w_head] && !dec_stop &&
+                    (!slot_first[w_head] || et_n >= slot_n[w_head]) &&
+                    (!w_run || (w_e == w_deg - WE'(1)));
+  wire w_start    = w_ok_start;
+
+  localparam int REL_D = 5;
+  wire [WE-1:0]      w_rel  = (w_deg > WE'(REL_D)) ? w_deg - WE'(REL_D) : '0;
+  wire [W_COL-1:0]   wcol1  = wsd1[W_SHIFT +: W_COL];
+  wire               unused_wlast = wsd1[W_SCHED-1];
+  wire [W_SHIFT-1:0] wu1    = W_SHIFT'(wg1) + wsd1[W_SHIFT-1:0];
+  wire [W_SHIFT-1:0] wu1_lo = wu1 & W_SHIFT'(G - 1);
+  wire [WNH-1:0]     wrot1  = WNH'(wu1 >> WG);
+  wire [WA-1:0]      waddr1 = WA'(wcol1) * WA'(G) + WA'(wu1_lo);
+
+  // ================================================================ lanes
   logic [NH*REC_W-1:0] rec_new;
   logic [NH*APP_W-1:0] lane_l, lane_q, lane_a;
   logic [NH-1:0]       lane_hd, lane_snew, lane_flip, lane_neg;
-  wire  first_iter = iter == 8'd0;
-  wire  first_e2   = e2 == '0;
-  wire  in_rd2     = v2 && pmode == M_RD;
-  wire  in_wr2     = v2 && pmode == M_WR;
-  wire  in_sat2    = v2 && pmode == M_SAT;
+  wire  in_rd2  = v2 && mode2 == M_RD;
+  wire  in_sat2 = v2 && mode2 == M_SAT;
+  wire  first_e2 = e2 == '0;
   assign lane_l = rot_banks_r(app_rdata, rot2);
 
   for (genvar t = 0; t < NH; t++) begin : g_lane
@@ -300,11 +347,11 @@ module qcldpc_dec_core
       .clk,
       .rd_start(first_e2), .rd_en(in_rd2), .rd_e(IDX_W'(e2)),
       .rd_l($signed(lane_l[t*APP_W +: APP_W])),
-      .rd_rec(first_iter ? '0 : rec_cur[t*REC_W +: REC_W]),
-      .rd_sgn(first_iter ? 1'b0 : sgn2[t]),
+      .rd_rec(fi2 ? '0 : rec_old[slot2][t*REC_W +: REC_W]),
+      .rd_sgn(fi2 ? 1'b0 : sgn2[t]),
       .rd_q(lane_q[t*APP_W +: APP_W]), .rd_hd(lane_hd[t]), .rd_snew(lane_snew[t]),
       .new_rec(rec_new[t*REC_W +: REC_W]), .row_par(unused_par),
-      .wr_en(in_wr2), .wr_e(IDX_W'(e2)), .wr_rec(rec_cur[t*REC_W +: REC_W]),
+      .wr_en(wv2), .wr_e(IDX_W'(we2)), .wr_rec(rec_wr[wslot2][t*REC_W +: REC_W]),
       .wr_q($signed(qe[APP_W-1:0])), .wr_hd(qe[APP_W]),
       .wr_a(lane_a[t*APP_W +: APP_W]), .wr_flip(lane_flip[t])
     );
@@ -315,6 +362,23 @@ module qcldpc_dec_core
   always_comb begin
     for (int t = 0; t < NH; t++) q_word[t*(APP_W+1) +: (APP_W+1)] = {lane_hd[t], lane_q[t*APP_W +: APP_W]};
   end
+
+  // ================================================================ read scheduler
+  logic [WN-1:0]      rs_n;             // global index of the layer being read
+  logic [W_LAYER-1:0] rs_l;
+  logic [WG:0]        rs_k;
+  logic               rs_slot, rs_on;
+  wire rs_barrier_ok = (rs_k != '0) || (et_n + WN'(1) >= rs_n);
+  wire rs_req = rs_on && !dec_stop && (rs_n < limit_layers) && rs_barrier_ok && !slot_busy[rs_slot];
+
+  // ================================================================ early-termination controller
+  typedef enum logic [3:0] {E_IDLE, E_CHK_SEL, E_CHK_GO, E_CHK_WAIT, E_CHK_DONE, E_ARM, E_FINISH} et_state_t;
+  et_state_t          et_state;
+  wire                et_busy = et_state != E_IDLE;
+  logic [W_LAYER-1:0] et_l;             // layer being processed
+  logic [W_LAYER-1:0] ck_layer;
+  logic [WG:0]        ck_k;
+  logic               ck_bad;
 
   // ================================================================ chain-fix state
   logic [W_LAYER-1:0] un_l [MAXUNSAT + 1];  // unsatisfied rows (layer, row offset)
@@ -343,6 +407,38 @@ module qcldpc_dec_core
   wire [WNH-1:0] fl_bank = WNH'(fl_off[fi] >> WG);
   wire           sweep_last = (grp_k == (WG+1)'(G - 1)) && (sw_layer == W_LAYER'(MB - 1));
 
+  // ================================================================ read-engine request mux
+  // priority: chain fix, early-termination check passes, read scheduler
+  always_comb begin
+    re_req          = 1'b0;
+    re_req_mode     = M_SAT;
+    re_req_l        = sw_layer;
+    re_req_g        = WG'(grp_k);
+    re_req_slot     = 1'b0;
+    re_req_fi       = 1'b0;
+    re_req_n        = '0;
+    re_req_lastgrp  = 1'b0;
+    re_req_firstgrp = 1'b0;
+    if (state == S_CF_GO) begin
+      re_req = 1'b1;
+    end else if (et_state == E_CHK_GO) begin
+      re_req   = 1'b1;
+      re_req_l = ck_layer;
+      re_req_g = WG'(ck_k);
+    end else if (rs_req) begin
+      re_req          = 1'b1;
+      re_req_mode     = M_RD;
+      re_req_l        = rs_l;
+      re_req_g        = gstart_rom[rs_l] + WG'(rs_k);
+      re_req_slot     = rs_slot;
+      re_req_fi       = rs_n < WN'(MB);
+      re_req_n        = rs_n;
+      re_req_lastgrp  = rs_k == (WG+1)'(G - 1);
+      re_req_firstgrp = rs_k == '0;
+    end
+  end
+  wire rs_acc = re_acc && (state != S_CF_GO) && (et_state != E_CHK_GO);
+
   // ================================================================ output state
   logic [$clog2(KB+1)-1:0]        oc;
   logic [WG:0]                    oa;
@@ -369,6 +465,10 @@ module qcldpc_dec_core
   end
   assign frame_done    = (state == S_OUT_STATUS) && m_tready;
   assign busy          = state != S_IDLE;
+  assign res_converged = converged;
+  assign res_rescued   = rescued;
+  assign res_layers    = layers_done;
+  assign res_checks    = checks;
   always_comb begin
     case (state)
       S_IDLE:                     phase = 2'd0;
@@ -377,23 +477,19 @@ module qcldpc_dec_core
       default:                    phase = 2'd2;
     endcase
   end
-  assign res_converged = converged;
-  assign res_rescued   = rescued;
-  assign res_layers    = layers_done;
-  assign res_checks    = checks;
 
   // APP write port
   always_comb begin
     logic [APP_W-1:0] v;
     app_we    = 1'b0;
-    app_waddr = addr2;
-    app_wdata = rot_banks_l(lane_a, rot2);
+    app_waddr = waddr2;
+    app_wdata = rot_banks_l(lane_a, wrot2);
     v         = app_rdata[APP_W * int'(fl_bank) +: APP_W];
     if (state == S_LOAD_WR) begin
       app_we    = 1'b1;
       app_waddr = WA'(ld_col) * WA'(G) + WA'(ld_a);
       for (int b = 0; b < NH; b++) app_wdata[b*APP_W +: APP_W] = asm_llr[int'(ld_a) + G * b];
-    end else if (in_wr2) begin
+    end else if (wv2) begin
       app_we = 1'b1;
     end else if (state == S_CF_FWR || state == S_CF_UWR) begin
       app_we    = 1'b1;
@@ -421,105 +517,337 @@ module qcldpc_dec_core
   end
 
   // trace taps
-  assign tr_app_we    = in_wr2;
-  assign tr_app_addr  = addr2;
+  assign tr_app_we    = wv2;
+  assign tr_app_addr  = waddr2;
   assign tr_app_data  = app_wdata;
-  assign tr_rec_we    = state == S_COMMIT;
-  assign tr_rec_data  = rec_new;
+  assign tr_rec_we    = w_start;
+  assign tr_rec_data  = rec_wr[w_head];
   assign tr_post      = (state == S_CF_POST) && (fi < n_fl);
   assign tr_post_addr = fl_addr;
   assign tr_post_bank = fl_bank;
 
-  // ================================================================ sequential: pass engine + load datapath
+  // ================================================================ sequential: engines, scheduler, ET, load datapath
+  wire run_init = state == S_INIT;
   always_ff @(posedge clk) begin
-    if (!rst_n) begin
-      p_run     <= 1'b0;
-      p_busy    <= 1'b0;
-      pass_done <= 1'b0;
-      v1        <= 1'b0;
-      v2        <= 1'b0;
-      gb_cnt    <= '0;
+    tr_layer_done <= 1'b0;
+    tr_check      <= 1'b0;
+    sat_done      <= 1'b0;
+    if (!rst_n || run_init) begin
+      p_run    <= 1'b0;
+      v1       <= 1'b0;
+      v2       <= 1'b0;
+      fin      <= 1'b0;
+      w_run    <= 1'b0;
+      wv1      <= 1'b0;
+      wv2      <= 1'b0;
+      wfin     <= 1'b0;
+      w_head   <= 1'b0;
+      rs_n     <= '0;
+      rs_l     <= '0;
+      rs_k     <= '0;
+      rs_slot  <= 1'b0;
+      rs_on    <= run_init;
+      et_state <= E_IDLE;
+      et_n     <= '0;
+      dec_stop <= 1'b0;
+      for (int s = 0; s < 2; s++) begin
+        slot_busy[s]  <= 1'b0;
+        slot_ready[s] <= 1'b0;
+      end
+      if (!rst_n) gb_cnt <= '0;
+      if (run_init) begin
+        layers_done <= '0;
+        checks      <= '0;
+        ok          <= '0;
+        failed      <= '0;
+        armed       <= 1'b0;
+        converged   <= 1'b0;
+        rescued     <= 1'b0;
+        limit_layers <= WN'(iter_limit) * WN'(MB);
+      end
     end else begin
-      pass_done <= p_busy && !p_run && !v1 && !v2 && !start_pass;
-      if (p_busy && !p_run && !v1 && !v2) p_busy <= 1'b0;
-      // stage 0 -> 1
+      // ---------------------------------------------------- read engine
+      // stage 0
+      if (re_acc) begin
+        p_run    <= 1'b1;
+        p_e      <= '0;
+        p_g      <= re_req_g;
+        p_lstart <= loff_rom[re_req_l];
+        p_deg    <= WE'(loff_rom[int'(re_req_l) + 1] - loff_rom[re_req_l]);
+        p_slot   <= re_req_slot;
+        p_fi     <= re_req_fi;
+        p_mode   <= re_req_mode;
+        if (re_req_mode == M_RD) begin
+          rec_old[re_req_slot]    <= rec_mem[int'(re_req_l) * G + int'(re_req_g)];
+          slot_busy[re_req_slot]  <= 1'b1;
+          slot_l[re_req_slot]     <= re_req_l;
+          slot_g[re_req_slot]     <= re_req_g;
+          slot_n[re_req_slot]     <= re_req_n;
+          slot_first[re_req_slot] <= re_req_firstgrp;
+          slot_last[re_req_slot]  <= re_req_lastgrp;
+        end
+      end else if (p_run && p_e == p_deg - WE'(1)) begin
+        p_run <= 1'b0;
+      end
       v1 <= p_run;
       if (p_run) begin
-        sd1 <= sched_rom[int'(p_lstart) + int'(p_e)];
-        e1  <= p_e;
-        if (p_e == p_deg - WE'(1)) p_run <= 1'b0;
-        p_e <= p_e + WE'(1);
+        sd1     <= sched_rom[int'(p_lstart) + int'(p_e)];
+        e1      <= p_e;
+        g1      <= p_g;
+        lstart1 <= p_lstart;
+        slot1   <= p_slot;
+        fi1     <= p_fi;
+        mode1   <= p_mode;
+        last1   <= p_e == p_deg - WE'(1);
+        if (!(re_acc && p_e == p_deg - WE'(1))) p_e <= p_e + WE'(1);
       end
-      // stage 1 -> 2
+      // stage 1
       v2 <= v1;
       if (v1) begin
         e2     <= e1;
         rot2   <= rot1;
-        addr2  <= addr1;
         saddr2 <= saddr1;
         sgn2   <= sgn_mem[saddr1];
-        q2     <= q_mem[e1];
-        cmask2 <= cmask_rom[col1];
+        slot2  <= slot1;
+        fi2    <= fi1;
+        mode2  <= mode1;
+        last2  <= last1;
       end
       // stage 2
       if (in_rd2) begin
-        sgn_mem[saddr2] <= lane_snew;
-        q_mem[e2]       <= q_word;
-      end
-      if (in_wr2) begin
-        par_acc <= (first_e2 ? '0 : par_acc) ^ lane_neg;
-        if (|lane_flip) clr_mask <= clr_mask | cmask2;
+        sgn_mem[saddr2]                  <= lane_snew;
+        q_mem[int'(slot2) * MAX_DEG + int'(e2)] <= q_word;
       end
       if (in_sat2) par_acc <= (first_e2 ? '0 : par_acc) ^ lane_hd;
-      // pass start
-      if (start_pass) begin
-        p_run    <= 1'b1;
-        p_busy   <= 1'b1;
-        p_e      <= '0;
-        p_g      <= start_g;
-        p_lstart <= loff_rom[start_l];
-        p_deg    <= WE'(loff_rom[int'(start_l) + 1] - loff_rom[start_l]);
-        pmode    <= start_mode;
-        if (start_mode == M_RD) rec_cur <= rec_mem[int'(start_l) * G + int'(start_g)];
+      fin      <= v2 && last2;
+      fin_slot <= slot2;
+      fin_mode <= mode2;
+      // group finished
+      if (fin) begin
+        if (fin_mode == M_RD) begin
+          rec_wr[fin_slot]     <= rec_new;
+          slot_ready[fin_slot] <= 1'b1;
+        end else begin
+          sat_par  <= par_acc;
+          sat_done <= 1'b1;
+        end
       end
-      // record commit
-      if (state == S_COMMIT) begin
-        rec_mem[int'(layer) * G + int'(p_g)] <= rec_new;
-        rec_cur <= rec_new;
-      end
-      if (state == S_LAYER) clr_mask <= '0;
 
-      // load gearbox
-      if (state == S_LOAD || state == S_IDLE) begin
-        logic [BUF_W-1:0] g;
-        logic [WBUF-1:0]  c;
-        g = gb;
-        c = gb_cnt;
-        if (can_emit && !chunk_short) begin
-          g = g >> chunk_bits;
-          c = c - chunk_bits;
+      // ---------------------------------------------------- read scheduler
+      if (rs_acc) begin
+        rs_slot <= !rs_slot;
+        if (rs_k == (WG+1)'(G - 1)) begin
+          rs_k <= '0;
+          rs_n <= rs_n + WN'(1);
+          rs_l <= (rs_l == W_LAYER'(MB - 1)) ? '0 : rs_l + 1'b1;
+        end else begin
+          rs_k <= rs_k + 1'b1;
         end
-        if (accept) begin
-          g = g | (BUF_W'(s_tdata) << c);
-          c = c + WBUF'(DATA_W);
-        end
-        gb     <= g;
-        gb_cnt <= c;
       end
+
+      // ---------------------------------------------------- write engine
+      if (w_start) begin
+        w_run     <= 1'b1;
+        w_e       <= '0;
+        w_slot    <= w_head;
+        w_g       <= slot_g[w_head];
+        w_lstart  <= loff_rom[slot_l[w_head]];
+        w_deg     <= WE'(loff_rom[int'(slot_l[w_head]) + 1] - loff_rom[slot_l[w_head]]);
+        w_lastgrp <= slot_last[w_head];
+        slot_ready[w_head] <= 1'b0;
+        w_head    <= !w_head;
+        rec_mem[int'(slot_l[w_head]) * G + int'(slot_g[w_head])] <= rec_wr[w_head];   // commit
+        if (slot_first[w_head]) begin
+          wok      <= 1'b1;
+          clr_mask <= '0;
+          et_l     <= slot_l[w_head];
+        end
+      end else if (w_run && w_e == w_deg - WE'(1)) begin
+        w_run <= 1'b0;
+      end
+      // Release the slot REL_D edges before the write group ends: the next read
+      // group into it then starts in lockstep with the write engine, so every
+      // group's read-to-write latency stays a few cycles (the schedule is
+      // hazard-free up to MAX_HAZARD_FREE_LATENCY) even after write stalls, and
+      // its Q / record writes stay behind this group's reads of them.
+      if (w_run && w_e == w_rel) slot_busy[w_slot] <= 1'b0;
+      wv1 <= w_run;
+      if (w_run) begin
+        wsd1   <= sched_rom[int'(w_lstart) + int'(w_e)];
+        we1    <= w_e;
+        wg1    <= w_g;
+        wslot1 <= w_slot;
+        wlast1 <= w_e == w_deg - WE'(1);
+        wlg1   <= w_lastgrp;
+        if (!(w_start && w_e == w_deg - WE'(1))) w_e <= w_e + WE'(1);
+      end
+      wv2 <= wv1;
+      if (wv1) begin
+        we2    <= we1;
+        wrot2  <= wrot1;
+        waddr2 <= waddr1;
+        q2     <= q_mem[int'(wslot1) * MAX_DEG + int'(we1)];
+        cmask2 <= cmask_rom[wcol1];
+        wslot2 <= wslot1;
+        wlast2 <= wlast1;
+        wlg2   <= wlg1;
+      end
+      if (wv2) begin
+        wpar <= ((we2 == '0) ? '0 : wpar) ^ lane_neg;
+        if (|lane_flip) clr_mask <= clr_mask | cmask2;   // never with a layer's first w_start
+      end
+      wfin      <= wv2 && wlast2;
+      wfin_last <= wlg2;
+      if (wfin) begin
+        if (|wpar) wok <= 1'b0;
+      end
+
+      // ---------------------------------------------------- early termination
+      case (et_state)
+        E_IDLE: if (et_go) begin
+          logic [MB-1:0] excl, ok_n, failed_n;
+          excl            = clr_mask & ~(MB'(1) << et_l);
+          ok_n            = ok & ~excl;
+          failed_n        = failed & ~excl;
+          ok_n[et_l]      = wok_f;
+          failed_n[et_l]  = 1'b0;
+          ok              <= ok_n;
+          failed          <= failed_n;
+          layers_done     <= layers_done + 16'd1;
+          tr_layer_done   <= 1'b1;
+          tr_layer_flag   <= wok_f;
+          if (&ok_n) begin
+            if (cfg_et_en) begin
+              converged <= 1'b1;
+              dec_stop  <= 1'b1;
+            end else begin
+              et_n <= et_n + WN'(1);   // all verified: no check pass, no arming
+            end
+          end else if (armed) begin
+            armed         <= 1'b0;
+            tr_check_mask <= '0;
+            tr_check_pass <= '0;
+            ck_layer      <= '0;
+            et_state      <= E_CHK_SEL;
+          end else begin
+            if (clr_mask == '0 && (MB - popc(ok_n)) <= int'(cfg_et_k)) armed <= 1'b1;
+            et_n <= et_n + WN'(1);
+          end
+        end
+        E_CHK_SEL: begin   // next unverified, not failed layer >= ck_layer
+          logic               found;
+          logic [W_LAYER-1:0] x;
+          found = 1'b0;
+          x     = '0;
+          for (int i = MB - 1; i >= 0; i--)
+            if (i >= int'(ck_layer) && !ok[i] && !failed[i]) begin
+              found = 1'b1;
+              x     = W_LAYER'(i);
+            end
+          if (found) begin
+            ck_layer <= x;
+            ck_bad   <= 1'b0;
+            ck_k     <= '0;
+            et_state <= E_CHK_GO;
+          end else begin
+            et_state <= E_CHK_DONE;
+          end
+        end
+        E_CHK_GO: if (re_acc) et_state <= E_CHK_WAIT;
+        E_CHK_WAIT: if (sat_done) begin
+          if (ck_k == (WG+1)'(G - 1)) begin
+            tr_check_mask[ck_layer] <= 1'b1;
+            if (!ck_bad && !(|sat_par)) begin
+              tr_check_pass[ck_layer] <= 1'b1;
+              ok[ck_layer]            <= 1'b1;
+            end else begin
+              failed[ck_layer] <= 1'b1;
+            end
+            if (ck_layer == W_LAYER'(MB - 1)) et_state <= E_CHK_DONE;
+            else begin
+              ck_layer <= ck_layer + 1'b1;
+              et_state <= E_CHK_SEL;
+            end
+          end else begin
+            ck_bad   <= ck_bad | (|sat_par);
+            ck_k     <= ck_k + 1'b1;
+            et_state <= E_CHK_GO;
+          end
+        end
+        E_CHK_DONE: begin
+          if (tr_check_mask != '0) begin
+            checks         <= checks + 16'd1;
+            tr_check       <= 1'b1;
+            tr_check_after <= layers_done;
+          end
+          if (&ok) begin
+            if (cfg_et_en) begin
+              converged <= 1'b1;
+              dec_stop  <= 1'b1;
+              et_state  <= E_IDLE;
+            end else begin
+              et_state <= E_FINISH;
+            end
+          end else begin
+            et_state <= E_ARM;
+          end
+        end
+        E_ARM: begin
+          if (clr_mask == '0 && (MB - popc(ok)) <= int'(cfg_et_k)) armed <= 1'b1;
+          et_state <= E_FINISH;
+        end
+        E_FINISH: begin
+          et_n     <= et_n + WN'(1);
+          et_state <= E_IDLE;
+        end
+        default: et_state <= E_IDLE;
+      endcase
+
+      // convergence: discard read-ahead
+      if (dec_stop) begin
+        p_run <= 1'b0;
+        v1    <= 1'b0;
+        v2    <= 1'b0;
+        fin   <= 1'b0;
+        rs_on <= 1'b0;
+        for (int s = 0; s < 2; s++) begin
+          slot_busy[s]  <= 1'b0;
+          slot_ready[s] <= 1'b0;
+        end
+      end
+    end
+
+    // ---------------------------------------------------- load gearbox (independent of run_init)
+    if (rst_n && (state == S_LOAD || state == S_IDLE)) begin
+      logic [BUF_W-1:0] g;
+      logic [WBUF-1:0]  c;
+      g = gb;
+      c = gb_cnt;
+      if (can_emit && !chunk_short) begin
+        g = g >> chunk_bits;
+        c = c - chunk_bits;
+      end
+      if (accept) begin
+        g = g | (BUF_W'(s_tdata) << c);
+        c = c + WBUF'(DATA_W);
+      end
+      gb     <= g;
+      gb_cnt <= c;
     end
   end
 
+  wire dec_done = (dec_stop || (et_n == limit_layers && !et_busy)) && !p_run && !v1 && !v2 && !fin &&
+                  !w_run && !wv1 && !wv2 && !wfin;
+
   // ================================================================ sequential: frame FSM
   always_ff @(posedge clk) begin
-    tr_layer_done <= 1'b0;
-    tr_check      <= 1'b0;
     if (!rst_n) begin
       state <= S_IDLE;
     end else begin
       case (state)
         // ------------------------------------------------ load
         S_IDLE: if (accept) begin
-          rd_soft         <= cfg_soft;
+          rd_soft      <= cfg_soft;
           iter_limit   <= ((cfg_soft ? cfg_iter_soft : cfg_iter_hard) == 8'd0) ? 8'd1
                                                                               : (cfg_soft ? cfg_iter_soft : cfg_iter_hard);
           in_beats     <= WIB'(1);
@@ -549,141 +877,8 @@ module qcldpc_dec_core
             state  <= (ld_col == $bits(ld_col)'(NB - 1)) ? S_INIT : S_LOAD;
           end
         end
-        S_INIT: begin
-          iter        <= '0;
-          layer       <= '0;
-          layers_done <= '0;
-          checks      <= '0;
-          ok          <= '0;
-          failed      <= '0;
-          armed       <= 1'b0;
-          converged   <= 1'b0;
-          rescued     <= 1'b0;
-          state       <= S_LAYER;
-        end
-
-        // ------------------------------------------------ one layer, group by group
-        S_LAYER: begin
-          grp_k <= '0;
-          wok   <= 1'b1;
-          state <= S_RD_GO;
-        end
-        S_RD_GO:   state <= S_RD_WAIT;
-        S_RD_WAIT: if (pass_done) state <= S_COMMIT;
-        S_COMMIT:  state <= S_WR_GO;
-        S_WR_GO:   state <= S_WR_WAIT;
-        S_WR_WAIT: if (pass_done) state <= S_GRP_END;
-        S_GRP_END: begin
-          if (|par_acc) wok <= 1'b0;
-          if (grp_k == (WG+1)'(G - 1)) begin
-            state <= S_LAYER_END;
-          end else begin
-            grp_k <= grp_k + 1'b1;
-            state <= S_RD_GO;
-          end
-        end
-
-        // ------------------------------------------------ early termination
-        S_LAYER_END: begin
-          logic [MB-1:0] excl, ok_n, failed_n;
-          excl            = clr_mask & ~(MB'(1) << layer);
-          ok_n            = ok & ~excl;
-          failed_n        = failed & ~excl;
-          ok_n[layer]     = wok;
-          failed_n[layer] = 1'b0;
-          ok              <= ok_n;
-          failed          <= failed_n;
-          layers_done     <= layers_done + 16'd1;
-          tr_layer_done   <= 1'b1;
-          tr_layer_flag   <= wok;
-          if (&ok_n) begin
-            if (cfg_et_en) begin
-              converged <= 1'b1;
-              state     <= S_DEC_END;
-            end else begin
-              state <= S_NEXT;          // all verified: no check pass, no arming
-            end
-          end else if (armed) begin
-            armed         <= 1'b0;
-            tr_check_mask <= '0;
-            tr_check_pass <= '0;
-            sw_layer      <= '0;
-            state         <= S_CHK_SEL;
-          end else begin
-            state <= S_ARM;
-          end
-        end
-        S_CHK_SEL: begin   // next unverified, not failed layer >= sw_layer
-          logic               found;
-          logic [W_LAYER-1:0] x;
-          found = 1'b0;
-          x     = '0;
-          for (int i = MB - 1; i >= 0; i--)
-            if (i >= int'(sw_layer) && !ok[i] && !failed[i]) begin
-              found = 1'b1;
-              x     = W_LAYER'(i);
-            end
-          if (found) begin
-            sw_layer <= x;
-            sw_bad   <= 1'b0;
-            grp_k    <= '0;
-            state    <= S_CHK_GO;
-          end else begin
-            state <= S_CHK_DONE;
-          end
-        end
-        S_CHK_GO:   state <= S_CHK_WAIT;
-        S_CHK_WAIT: if (pass_done) begin
-          if (grp_k == (WG+1)'(G - 1)) begin
-            tr_check_mask[sw_layer] <= 1'b1;
-            if (!sw_bad && !(|par_acc)) begin
-              tr_check_pass[sw_layer] <= 1'b1;
-              ok[sw_layer]            <= 1'b1;
-            end else begin
-              failed[sw_layer] <= 1'b1;
-            end
-            if (sw_layer == W_LAYER'(MB - 1)) state <= S_CHK_DONE;
-            else begin
-              sw_layer <= sw_layer + 1'b1;
-              state    <= S_CHK_SEL;
-            end
-          end else begin
-            sw_bad <= sw_bad | (|par_acc);
-            grp_k  <= grp_k + 1'b1;
-            state  <= S_CHK_GO;
-          end
-        end
-        S_CHK_DONE: begin
-          if (tr_check_mask != '0) begin
-            checks         <= checks + 16'd1;
-            tr_check       <= 1'b1;
-            tr_check_after <= layers_done;
-          end
-          if (&ok) begin
-            if (cfg_et_en) begin
-              converged <= 1'b1;
-              state     <= S_DEC_END;
-            end else begin
-              state <= S_NEXT;
-            end
-          end else begin
-            state <= S_ARM;
-          end
-        end
-        S_ARM: begin
-          if (clr_mask == '0 && (MB - popc(ok)) <= int'(cfg_et_k)) armed <= 1'b1;
-          state <= S_NEXT;
-        end
-        S_NEXT: begin
-          if (layer == W_LAYER'(MB - 1)) begin
-            layer <= '0;
-            iter  <= iter + 8'd1;
-            state <= (iter + 8'd1 == iter_limit) ? S_DEC_END : S_LAYER;
-          end else begin
-            layer <= layer + 1'b1;
-            state <= S_LAYER;
-          end
-        end
+        S_INIT: state <= S_RUN;          // engines, scheduler and ET reset in this cycle
+        S_RUN:  if (dec_done) state <= S_DEC_END;
         S_DEC_END: begin
           if (!converged && cfg_cf_en) begin
             n_un      <= '0;
@@ -697,10 +892,10 @@ module qcldpc_dec_core
         end
 
         // ------------------------------------------------ chain fix
-        S_CF_GO:   state <= S_CF_WAIT;
-        S_CF_WAIT: if (pass_done) begin
+        S_CF_GO:   if (re_acc) state <= S_CF_WAIT;
+        S_CF_WAIT: if (sat_done) begin
           if (cf_verify) begin
-            if (|par_acc) begin            // a row is unsatisfied: undo, next candidate
+            if (|sat_par) begin            // a row is unsatisfied: undo, next candidate
               fi    <= '0;
               state <= S_CF_URD;
             end else if (sweep_last) begin // every row satisfied: accept
@@ -714,7 +909,7 @@ module qcldpc_dec_core
               state <= S_CF_GO;
             end
           end else begin
-            scan  <= par_acc;
+            scan  <= sat_par;
             state <= S_CF_SCAN;
           end
         end
@@ -958,4 +1153,26 @@ module qcldpc_dec_core
       endcase
     end
   end
+
+`ifndef SYNTHESIS
+  // ---------------------------------------------------------------- hazard monitor (simulation only)
+  // A word read by a phase-1 group is pending until that group writes it back.
+  // Any read of a pending word would see stale data: the schedule must prevent it.
+  logic [NB*G-1:0] pending;
+  always_ff @(posedge clk) begin
+    if (!rst_n || state == S_INIT) pending <= '0;
+    else begin
+      if (v1) begin
+        // check passes may read words of the layer being read ahead: they
+        // must see the state before it, which they do (its writes wait for ET)
+        if (mode1 == M_RD && pending[addr1]) begin
+          $display("qcldpc_dec_core: read slot %0d edge %0d, reading layer index %0d, ET at %0d", slot1, e1, rs_n, et_n);
+          $fatal(1, "qcldpc_dec_core: APP read hazard at word %0d", addr1);
+        end
+        if (mode1 == M_RD) pending[addr1] <= 1'b1;
+      end
+      if (wv2) pending[waddr2] <= 1'b0;
+    end
+  end
+`endif
 endmodule
