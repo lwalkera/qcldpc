@@ -368,29 +368,29 @@ That's roughly 12 k LUTs and 10 k FFs, with no DSPs.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/throughput_budget-dark.svg">
-  <img alt="Average decoding cost per page rising from 1.7 to 7.9 iterations as raw BER goes from 0.05% to 0.7%, with budget lines at 5.6, 6.8 and 7.5 iterations for 150, 180 and 200 MHz" src="figures/throughput_budget-light.svg">
+  <img alt="Average decoding cost per page rising from 1.7 to 7.9 iterations as raw BER goes from 0.05% to 0.7% at 4/8/6, and from 5.2 to 9.5 between 0.6% and 0.75% at 5/9/7, with budget lines at 5.6, 6.8 and 7.5 iterations for 150, 180 and 200 MHz" src="figures/throughput_budget-light.svg">
 </picture>
 
 400 Mbit/s of user data is one 16 KiB page every 327.7 µs. One iteration is
 8 732 clocks at Nh = 64. The measured average cost below includes the
-early-termination check passes; it was measured with 4/8/6 widths, max 20
-iterations, on the previous code.
+early-termination check passes. Two sources:
+* **4/8/6 row:** measured at max 20 iterations, on the previous code.
+* **5/9/7 row (default):** the confirmation campaign on the current code, at
+  max 30 iterations and 10⁶ frames per point; 173 217 frames at 0.75%.
 
-| Raw BER | 0.05% | 0.1% | 0.2% | 0.3% | 0.4% | 0.5% | 0.6% | 0.65% | 0.7% |
-|---|---|---|---|---|---|---|---|---|---|
-| Cost (iterations) | 1.74 | 1.95 | 2.47 | 2.96 | 3.54 | 4.34 | 5.63 | 6.49 | 7.88 |
+| Raw BER | 0.05% | 0.1% | 0.2% | 0.3% | 0.4% | 0.5% | 0.6% | 0.65% | 0.7% | 0.75% |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Cost, 4/8/6 (iterations) | 1.74 | 1.95 | 2.47 | 2.96 | 3.54 | 4.34 | 5.63 | 6.49 | 7.88 | |
+| Cost, 5/9/7 (iterations) | | | | | | | 5.24 | 6.05 | 7.24 | 9.48 |
 
-| Clock | Budget (iterations per page) | Sustains 400 Mbit/s up to RBER |
-|---|---|---|
-| 150 MHz | 5.6 | ≈ 0.60% |
-| 180 MHz | 6.8 | ≈ 0.66% |
-| 200 MHz | 7.5 | ≈ 0.69% |
+| Clock | Budget (iterations per page) | 400 Mbit/s up to RBER, 5/9/7 | 4/8/6 |
+|---|---|---|---|
+| 150 MHz | 5.6 | ≈ 0.62% | ≈ 0.60% |
+| 180 MHz | 6.8 | ≈ 0.68% | ≈ 0.66% |
+| 200 MHz | 7.5 | ≈ 0.71% | ≈ 0.69% |
 
-The default 5/9/7 widths need about 6–15% fewer iterations near the edge:
-5.98 against 6.39 at RBER 0.65%, and 9.4 against 11.1 at 0.75%. That moves
-these limits up a little. The rare page that runs all 30 iterations takes
-about 4× the per-page budget, so the controller needs an input queue of a
-few pages.
+The rare page that runs all 30 iterations takes about 4× the per-page budget,
+so the controller needs an input queue of a few pages.
 
 ---
 
@@ -406,30 +406,49 @@ at 0.5σ spacing. Section 8 covers these channel assumptions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/correctability-dark.svg">
-  <img alt="Frame error rate against raw bit error rate: hard read falls off a cliff between 0.70 and 0.75 percent, 3-bit soft read between 1.57 and 1.67 percent; the parity-chain floor without the fix sits near 1e-7" src="figures/correctability-light.svg">
+  <img alt="Frame error rate against raw bit error rate: hard read falls off a cliff between 0.70 and 0.75 percent, 3-bit soft read at 5/9/7 between 1.77 and 1.88 percent; the parity-chain floor without the fix sits near 1e-7" src="figures/correctability-light.svg">
 </picture>
+
+Current code (distinct shifts), max 30 iterations, chain fix:
 
 | Configuration | Raw BER | Frames | Frame errors | FER |
 |---|---|---|---|---|
-| hard, 4/8/6, max 30 | 0.55%, 0.60%, 0.65% | 10⁶ each | 0 | < 3e-6 |
-| hard, 4/8/6, max 30 | 0.70% | 10⁶ | 4 (replayed from the max-20 run) | 4e-6 |
-| hard, 4/8/6, max 30 | 0.75% | 6 631 | 60 | 9.0e-3 |
-| hard, 5/9/7, max 30 | 0.65%, 0.70% | 200 000 each | 0 | < 1.5e-5 |
-| hard, 5/9/7, max 30 | 0.75% | 150 691 | 201 | 1.3e-3 |
-| hard, 5/9/7, max 30, **current code** | 0.75% | 28 482 | 40 | 1.4e-3 |
-| float, α = 0.8, max 30 | 0.70% / 0.75% | 200 000 / 49 887 | 1 / 200 | 5e-6 / 4.0e-3 |
-| 3-bit soft, 4/8/6, fixed LUT | 1.38%, 1.48%, 1.57% | 200 000 each | 0 | < 1.5e-5 |
-| 3-bit soft, 4/8/6, fixed LUT | 1.67% | 11 367 | 200 | 1.8e-2 |
+| **hard, 5/9/7 (default)** | 0.60%, 0.65% | 10⁶ each | 0 | < 3e-6 |
+| **hard, 5/9/7 (default)** | 0.70% | 10⁶ | 1 | 1e-6 |
+| **hard, 5/9/7 (default)** | 0.75% | 173 217 | 200 | 1.2e-3 |
+| hard, 4/8/6 | 0.70% | 300 000 | 1 | 3.3e-6 |
+| hard, 4/8/6 | 0.75% | 22 226 | 201 | 9.0e-3 |
+| **3-bit soft, 5/9/7, fixed LUT 15,11,6,2** | 1.48%, 1.57%, 1.67% | 300 000 each | 0 | < 1e-5 |
+| **3-bit soft, 5/9/7, fixed LUT 15,11,6,2** | 1.77% | 1 500 | 0 | < 2e-3 |
+| **3-bit soft, 5/9/7, fixed LUT 15,11,6,2** | 1.88% | 193 | 41 | 0.21 |
 
-The **waterfall is steep:** a hard read goes from no errors in 10⁶ frames at
-0.65% to about 1e-2 at 0.75%. A 3-bit soft read extends correctability by
-about 2.3×, to about 1.57% raw BER. The **wider 5/9/7 widths** cut FER at the
-edge about 7× and beat the float reference, whose α is not tuned. All rows
-except the one marked "current code" were measured on the previous code
-(c078fa0). The current code matches it at the waterfall edge: 5/9/7 at 0.75%
-gives FER 1.4e-3 at 9.41 average iterations, against 1.3e-3 and 9.41. That
-is expected, since only the distinct-shift rule changed. The larger
-confirmation campaign on it is running.
+Previous code (c078fa0), same settings unless noted:
+
+| Configuration | Raw BER | Frames | Frame errors | FER |
+|---|---|---|---|---|
+| hard, 4/8/6 | 0.55%, 0.60%, 0.65% | 10⁶ each | 0 | < 3e-6 |
+| hard, 4/8/6 | 0.70% | 10⁶ | 4 (replayed from the max-20 run) | 4e-6 |
+| hard, 5/9/7 | 0.75% | 150 691 | 201 | 1.3e-3 |
+| float, α = 0.8 | 0.70% / 0.75% | 200 000 / 49 887 | 1 / 200 | 5e-6 / 4.0e-3 |
+| 3-bit soft, 4/8/6, fixed LUT 7,5,3,1 | 1.38%, 1.48%, 1.57% | 200 000 each | 0 | < 1.5e-5 |
+| 3-bit soft, 4/8/6, fixed LUT 7,5,3,1 | 1.67% | 11 367 | 200 | 1.8e-2 |
+
+* **Steep waterfall:** with the default 5/9/7 widths, a hard read goes from no
+  errors in 10⁶ frames at 0.65% to 1 in 10⁶ at 0.70% and 1.2e-3 at 0.75%.
+* **Soft read reaches about 2.5× further:** a 3-bit soft read had no errors
+  in 300 000 frames up to 1.67% raw BER and none in 1 500 at 1.77%. It
+  fails at 1.88%.
+* **5/9/7 matters even more for soft reads:** the 5-bit LUT (15,11,6,2)
+  resolves the soft levels more finely than 4-bit (7,5,3,1). At 1.67% the
+  soft read went from FER 1.8e-2 at 15.4 iterations to no errors at 6.9
+  iterations.
+* **At the hard-read edge** the wider widths cut FER about 7×, and beat the
+  float reference, whose α is not tuned.
+* **The current code matches the previous one:** 1.2e-3 against 1.3e-3 at
+  0.75%, both at 9.41 iterations. Only the distinct-shift rule changed.
+* **The only failure at 0.70% is a waterfall frame:** frame 237932 fails at
+  both widths. It has 1 162 raw errors, about 4σ above the mean, and stalls
+  near 800 codeword errors. It is not a trapping set.
 
 ### 6.2 Early termination cost
 
@@ -489,7 +508,7 @@ checks b. It decodes each (a, b) cluster as the only errors:
 |---|---|---|---|---|---|---|
 | previous code, no fix (574 clusters) | 56 | 56 | 59 | 87 | 473 | 573 |
 | previous code, fix (1 148 clusters) | 0 | 0 | 1 | 3 | 124 | 781 |
-| current code, fix (574 clusters) | 0 | 0 | 0 | 1 | 1 | 323 |
+| current code, fix (4 592 clusters) | 0 | 0 | 0 | 3 | 17 | 2 581 |
 
 * **Previous code, no fix:** the 56 failures at a = 5–6 are the parity
   chains.
@@ -497,10 +516,13 @@ checks b. It decodes each (a, b) cluster as the only errors:
   column 455 (shift 42 in both layers 8 and 13) plus the 5-bit chain between
   those layers. Importance sampling put that structure at about 2e-11. The
   current code forbids repeated shifts and has no such structure.
-* **Current code:** the smallest failures left are clusters of 8 or more bits
-  around the weight-3 column kb, about p⁸ ≈ 1e-18 per pattern.
-* **Larger windows campaign:** the 8-trial run on the previous code agrees
-  (7 failures at a = 7, 11 at a = 8, none below).
+* **Current code (8 trials per column):** nothing fails below a = 8. At
+  a = 8–9, the failures are clusters around the weight-3 column kb, plus a
+  few with one info bit and 8 parity bits that leave that single info bit
+  wrong with all 4 checks unsatisfied. Each needs 8 or more specific errors,
+  about p⁸ ≈ 1e-18 per pattern.
+* **Previous code at 8 trials:** 7 failures at a = 7 and 11 at a = 8, none
+  below. This agrees with the run above.
 
 ### 6.5 Iteration limit
 
@@ -569,7 +591,7 @@ The contract has six parts:
 | A9 | One decoder instance, one page at a time, input double-buffered | No multi-frame interleaving. |
 | A10 | Error-rate figures from the C++ model are what the RTL will achieve | Holds if the RTL is bit-exact (section 7). |
 | A11 | FER is known to about 1e-6 by Monte-Carlo; lower rates come from importance sampling and trapping-set search | No hardware-speed emulation yet. |
-| A12 | Results measured on the previous code (c078fa0) carry over to the current one | Same construction except distinct shifts. Spot check at the waterfall edge agrees (1.4e-3 vs 1.3e-3). Full confirmation pending. |
+| A12 | Results measured on the previous code (c078fa0) carry over to the current one | Same construction except distinct shifts. Confirmed by the campaign on the current code: 1.2e-3 vs 1.3e-3 at 0.75%, the same iterations, and no failures at 0.60–0.65% in 10⁶ frames. |
 | A13 | Logic (LUT/FF) numbers are estimates | Not synthesised. Block-RAM numbers are exact tilings. |
 
 ---
@@ -586,7 +608,7 @@ The contract has six parts:
 | Parallelism | Nh = 64 lanes, edge-serial | Nh = 32 (too slow), 128 (more RAM width and logic) | Meets 400 Mbit/s at 200 MHz to RBER ≈ 0.69%. 128 only if the clock is ≈ 150 MHz. |
 | APP memory | One wide SDP RAM + Nh-wide rotator | z-wide rotator; 64 separate bank RAMs | A 64-way rotator instead of 256-way, and fewer RAMB36 (40 vs 64). |
 | C2V storage | Compressed records + 1 sign bit per edge, narrow time-shared port | Full messages per edge (7 b × 558 848 = 3.9 Mbit) | 836 kbit, about 4.7× less. The narrow port saves 9 RAMB36. |
-| LLR widths | 5/9/7 | 4/8/6 (−4.5 RAMB36, about −12% lane logic) | About 7× lower FER and 15% fewer iterations at the waterfall edge. 4/8/6 is a valid option when block RAM is tight. |
+| LLR widths | 5/9/7 | 4/8/6 (−4.5 RAMB36, about −12% lane logic) | Hard read: about 7× lower FER and 15% fewer iterations at the waterfall edge. 3-bit soft read: no errors in 300 k at 1.67% raw BER, against FER 1.8e-2 at 4/8/6. 4/8/6 is a valid option when block RAM is tight and only hard reads matter. |
 | Pipeline hazards | Static hazard-free schedule | Hazard scoreboard with stalls; drain each layer | Zero stalls, no hazard logic, 30% faster than draining. |
 | Early termination | Per-layer flags + read-only check pass | 57 clean layers in a row; full syndrome memory | Saves 0.65–0.85 iterations per page for 57 flags and a small FSM. A full syndrome would save only 0.1–0.35 more, for a 14.6 kbit, 4-port memory. |
 | Iteration limit | 30 | 20; 40–60 | Cuts FER at RBER 0.7% about 5×, with no change in average throughput. Beyond 30 the gains are small and the worst-case latency grows. |
@@ -597,8 +619,10 @@ The contract has six parts:
 
 ## 10. Open items and risks
 
-* **Confirmation campaign.** Results on the current code at 5/9/7 are running
-  on the faster Windows machine (`scripts/run_floor.bat`).
+* **Soft-read operating point.** The 5/9/7 soft-read waterfall lies between
+  1.77% (0 in 1 500) and 1.88% (FER 0.21) raw BER. That needs a deeper run,
+  and so does the LUT choice: the matched LUT is 15,9,5,2, the fixed one
+  15,11,6,2.
 * **RTL.** Encoder first, then decoder: lanes, rotators, memories, schedule
   control, early-termination FSM, chain-fix FSM. Verification against
   `qcldpc vectors` in Verilator.

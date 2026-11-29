@@ -160,7 +160,9 @@ iterations) it had about 7× lower FER than 4/8/6 and needed about 15% fewer
 iterations: FER 1.3e-3 and 9.4 iterations, against 9.0e-3 and 11.1 (see
 *Error floor*). **4/8/6 is a valid way to save block RAM:** 81 instead of 85.5
 RAMB36 at Nh = 64 with a hard read, and narrower lanes and rotators, about 12%
-less lane logic. At RBER 0.0065 and below, both had no frame errors in the
+less lane logic. It costs more on soft reads: at 1.67% raw BER the 3-bit soft read had
+no errors in 300 000 frames at 5/9/7, but FER 1.8e-2 at 4/8/6. Use 4/8/6
+only when hard reads matter most. At RBER 0.0065 and below, both had no frame errors in the
 runs so far: 1 M frames per point for 4/8/6, 200 k for 5/9/7. The narrow
 widths only give up margin at the waterfall edge, and a few percent of
 iterations there. The model, vectors and RTL tables are parameterised by the
@@ -389,6 +391,22 @@ failures left are column-kb parity structures of 8 or more bits, around
 p⁸ ≈ 1e-18 per pattern. Unless noted, the measurements in this section were
 made on the previous code (commit c078fa0, at the widths stated), which is
 statistically equivalent; the code file is in git history.
+
+**Confirmation campaign on the current code (Windows, max 30 iterations,
+chain fix):**
+* **Hard read, 5/9/7 (default):** 0 failures in 10⁶ frames at RBER 0.60% and
+  0.65%, 1 in 10⁶ at 0.70%, and FER 1.2e-3 at 0.75% (9.41 iterations). That
+  matches the previous code.
+* **Hard read, 4/8/6:** 1 in 300 000 at 0.70%, and 9.0e-3 at 0.75%.
+* **Only failure at 0.70%:** frame 237932, the same frame at both widths. It
+  is a waterfall frame with 1 162 raw errors, about 4σ high, stalled near
+  800 codeword errors.
+* **3-bit soft read, 5/9/7, LUT 15,11,6,2:** 0 in 300 000 at 1.48%, 1.57% and
+  1.67% raw BER. A short local run found 0 in 1 500 at 1.77% and FER 0.21 at
+  1.88%. At 4/8/6 the same soft read failed 1.8% of frames at 1.67%, so the
+  wider widths matter far more for soft reads.
+* **`tsearch`, 8 trials per column:** nothing fails below a = 8 (3 at a = 8,
+  17 at a = 9).
 
 **Low-weight codewords:** an exhaustive check (517 × 517 × 256 combinations)
 finds no codeword made of one or two info bits plus parity-chain segments,

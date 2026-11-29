@@ -32,6 +32,7 @@ MARKERS = ["o", "s", "D", "^"]
 
 plt.rcParams.update({
     "svg.fonttype": "none",  # keep text as text
+    "svg.hashsalt": "qcldpc",  # deterministic element ids, so unchanged charts don't diff
     "font.family": "sans-serif",
     "font.sans-serif": ["system-ui", "Segoe UI", "Helvetica", "Arial", "DejaVu Sans"],
     "font.size": 11,
@@ -79,7 +80,7 @@ PNG_DIR = None  # --png DIR: also write PNG previews there (for checking layout)
 
 def save(fig, name, mode):
     fig.tight_layout()
-    fig.savefig(os.path.join(OUT, f"{name}-{mode}.svg"), facecolor=fig.get_facecolor())
+    fig.savefig(os.path.join(OUT, f"{name}-{mode}.svg"), facecolor=fig.get_facecolor(), metadata={"Date": None})
     if PNG_DIR:
         fig.savefig(os.path.join(PNG_DIR, f"{name}-{mode}.png"), facecolor=fig.get_facecolor(), dpi=100)
     plt.close(fig)
@@ -101,21 +102,24 @@ def fig_correctability(t, mode):
     fig, ax = frame(t, "Frame error rate vs raw bit error rate", "raw bit error rate (%)", "frame error rate",
                     h=5.0)
     log_axis(ax, 1e-8, 1)
-    # Hard read, 4/8/6, max 30, chain fix (Windows campaigns; 0.70% from the
-    # exact replay of the 1e6-frame run).
-    series(ax, t, 0, [0.70, 0.75], [4e-6, 9.0e-3], [(0.55, 3e-6), (0.60, 3e-6), (0.65, 3e-6)],
+    # Hard read, 4/8/6, max 30, chain fix. Current code: 0.75% 201/22 226,
+    # 0.70% 1/300 000. Previous code (statistically equivalent): 0 in 1e6 at
+    # 0.55/0.60/0.65%.
+    series(ax, t, 0, [0.70, 0.75], [3.33e-6, 9.04e-3], [(0.55, 3e-6), (0.60, 3e-6), (0.65, 3e-6)],
            "hard read, 4/8/6 widths")
-    # Hard read, 5/9/7 (now default): 0.75% 201/150 691; 0 in 200 k at 0.65/0.70.
-    series(ax, t, 1, [0.75], [1.33e-3], [(0.65, 1.5e-5), (0.70, 1.5e-5)], "hard read, 5/9/7 widths (default)")
-    # 3-bit soft read, 4/8/6, fixed linear LUT: 1.67% 200/11 367; 0 in 200 k below.
-    series(ax, t, 2, [1.67], [1.76e-2], [(1.38, 1.5e-5), (1.48, 1.5e-5), (1.57, 1.5e-5)],
-           "3-bit soft read, 4/8/6, fixed LUT")
+    # Hard read, 5/9/7 (default), current code: 0.75% 200/173 217, 0.70%
+    # 1/1e6, 0 in 1e6 at 0.60/0.65%.
+    series(ax, t, 1, [0.70, 0.75], [1e-6, 1.155e-3], [(0.60, 3e-6), (0.65, 3e-6)], "hard read, 5/9/7 widths (default)")
+    # 3-bit soft read, 5/9/7, fixed LUT 15,11,6,2: 1.88% 41/193; 0 in 1 500 at
+    # 1.77%; 0 in 300 000 at 1.67/1.57/1.48%.
+    series(ax, t, 2, [1.88], [0.212], [(1.48, 1e-5), (1.57, 1e-5), (1.67, 1e-5), (1.77, 2e-3)],
+           "3-bit soft read, 5/9/7, fixed LUT")
     # Parity-chain floor estimate without the post-processing (importance sampling).
     series(ax, t, 3, [0.40, 0.50, 0.60], [1.1e-7, 3.1e-7, 7.1e-7], None,
            "parity-chain floor without chain fix (estimate)")
     ax.plot([], [], linestyle="none", marker="v", markersize=8, markerfacecolor="none",
             markeredgecolor=t["muted"], markeredgewidth=2, label="0 errors: 95% upper bound")
-    ax.set_xlim(0.35, 1.75)
+    ax.set_xlim(0.35, 1.95)
     legend(ax, t, below=True)
     save(fig, "correctability", mode)
 
@@ -137,15 +141,18 @@ def fig_et(t, mode):
 
 def fig_throughput(t, mode):
     fig, ax = frame(t, "Iteration budget for 400 Mbit/s (Nh = 64)", "raw bit error rate (%)",
-                    "iterations per page")
+                    "iterations per page", h=4.6)
     x = [0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.65, 0.7]
     y = [1.74, 1.95, 2.47, 2.96, 3.54, 4.34, 5.63, 6.49, 7.88]
-    series(ax, t, 0, x, y, None, "measured average cost, hard read")
+    series(ax, t, 0, x, y, None, "4/8/6 widths, hard read")
+    # 5/9/7 (default), current code, Windows confirmation campaign (cost_it).
+    series(ax, t, 1, [0.6, 0.65, 0.7, 0.75], [5.24, 6.05, 7.24, 9.48], None, "5/9/7 widths (default), hard read")
     for mhz, b in [(150, 5.63), (180, 6.75), (200, 7.50)]:
         ax.axhline(b, color=t["muted"], linewidth=1, zorder=1)
         ax.text(0.06, b + 0.12, f"budget at {mhz} MHz: {b:.1f}", color=t["ink2"], fontsize=10)
-    ax.set_ylim(0, 9)
-    ax.set_xlim(0, 0.75)
+    ax.set_ylim(0, 10)
+    ax.set_xlim(0, 0.78)
+    legend(ax, t, below=True)
     save(fig, "throughput_budget", mode)
 
 
@@ -185,8 +192,8 @@ def fig_tsearch(t, mode):
            "previous code, no chain fix")
     series(ax, t, 0, [7, 8, 9, 10], [1 / 1148, 3 / 1148, 124 / 1148, 781 / 1148], [(5, 3 / 1148), (6, 3 / 1148)],
            "previous code, chain fix")
-    series(ax, t, 2, [8, 9, 10], [1 / 574, 1 / 574, 323 / 574], [(5, 3 / 574), (6, 3 / 574), (7, 3 / 574)],
-           "current code (distinct shifts), chain fix")
+    series(ax, t, 2, [8, 9, 10], [3 / 4592, 17 / 4592, 2581 / 4592],
+           [(5, 3 / 4592), (6, 3 / 4592), (7, 3 / 4592)], "current code (distinct shifts), chain fix")
     ax.plot([], [], linestyle="none", marker="v", markersize=8, markerfacecolor="none",
             markeredgecolor=t["muted"], markeredgewidth=2, label="0 failures: 95% upper bound")
     legend(ax, t, below=True)
