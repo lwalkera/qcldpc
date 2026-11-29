@@ -12,6 +12,6 @@ package qc_sched_nh64_pkg;
   localparam int CYCLES_PER_ITER = 8732;
   localparam int STALLS_PER_ITER = 0;
   // the schedule needs no hazard/stall logic for any pipeline latency <= this
-  localparam int MAX_HAZARD_FREE_LATENCY = 35;
+  localparam int MAX_HAZARD_FREE_LATENCY = 34;
   localparam bit HAS_STALL_TABLE = 1'b0;
 endpackage

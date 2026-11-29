@@ -31,7 +31,7 @@ namespace qcldpc {
 struct ChannelConfig {
   enum Kind { BSC, AWGN } kind = BSC;
   int read_bits = 1;         // bits per read pattern (BSC: 1; AWGN: 0 = unquantised)
-  int ch_bits = 4;           // integer LLR width (signed) for matched_lut()
+  int ch_bits = 5;           // integer LLR width (signed) for matched_lut()
   int hard_llr = 0;          // BSC matched-LUT magnitude (0 => 2^(ch_bits-1)-1)
   double step_sigma = 0.5;   // AWGN soft-read threshold spacing in units of sigma
   double llr_scale = 0.0;    // AWGN override of matched-LUT integer scale (0 = auto)

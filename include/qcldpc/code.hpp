@@ -35,6 +35,10 @@ struct BuildParams {
   int dv = 4;                         // column weight of information columns
   uint64_t seed = 1;
   bool minimize6 = true;              // also minimise 6-cycles (4-cycles always avoided)
+  // Info columns never repeat a shift. Equal shifts s in layers a and b let
+  // the column's bit and the dual-diagonal parity chain between rows a and b
+  // (same offset) form a (1 + |a-b|, 2) trapping set (README "Error floor").
+  bool distinct_shifts = true;
 };
 
 struct CycleStats {

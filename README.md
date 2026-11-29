@@ -45,6 +45,7 @@ Parameters: `--info-bytes`, `--cw-bytes` / `--parity-bytes` / `--rate`, `--z`
 | column weights | 4 (info), 3 (one parity column), 2 (dual-diagonal) |
 | row degree | 38–39, 2183 circulants, 558 848 edges |
 | girth | 8 (no 4- or 6-cycles; checked by BFS on the lifted graph) |
+| info column shifts | all distinct within a column (`distinct_shifts`; see *Error floor*) |
 
 Parity must be a whole number of z-bit blocks. With 128 B of metadata, the
 1 840 B left over by an 18 352 B page is 57.5 blocks at z = 256. Instead, parity
@@ -91,7 +92,11 @@ decoder:
   min1/min2/idx/sign. Phase 1 reads `dc` edges, phase 2 writes `dc` edges.
   Consecutive groups, and consecutive layers, overlap those two phases. The
   per-Nh schedule makes that overlap hazard-free (see *Pipeline schedule*).
-* **C2V storage:** compressed per row (min1, min2, idx, sign-product: 17 b)
+* **LLR widths (ch / APP / C2V), default 5/9/7:** 5-bit channel LLRs
+  (LUT entries ±15), 9-bit APP and Q, 7-bit C2V messages (6-bit magnitudes).
+  4/8/6 also works and saves block RAM; see *LLR widths* below.
+* **C2V storage:** compressed per row (min1, min2, idx, sign-product: 19 b at
+  5/9/7, 17 b at 4/8/6)
   plus one sign bit per edge.
 * **Min-sum variant:** normalised 3/4 (`m - (m>>2)`), with stored values taken
   after normalisation. Offset-1 lost about 0.0005 RBER on hard reads.
@@ -128,7 +133,7 @@ flag updates after each layer, check passes armed and run as described in
 encoder is the info-part syndrome per block row (the same banked memory plus
 Nh rotator), followed by an XOR accumulator; see `include/qcldpc/encoder.hpp`.
 
-## First results (default code, fixed 4/8/6-bit, Nh-independent)
+## First results (earlier code, fixed 4/8/6-bit, Nh-independent)
 
 Hard read (BSC), 20 max iterations, normalised 3/4: 0/200 frame errors at RBER
 0.007 (avg 8.7 it), 2/200 at 0.0075 and about 50% at 0.008. 3-bit soft read
@@ -140,6 +145,22 @@ These are short runs of a few hundred frames, not error-floor data.
 For the earlier 18 560 B page code (rate 0.89, 2 048 B parity): 0/120 at 0.008
 and 1/120 at 0.0085. There, offset-1 min-sum gave 1/200 at 0.008 and 20/83 at
 0.0085, which is why normalised 3/4 is the default.
+
+## LLR widths: 5/9/7 default, 4/8/6 to save block RAM
+
+`--ch-bits`, `--app-bits` and `--c2v-bits` set the widths. The default is
+5/9/7 because at the waterfall edge (hard read, RBER 0.0075, max 30
+iterations) it had about 7× lower FER than 4/8/6 and needed about 15% fewer
+iterations: FER 1.3e-3 and 9.4 iterations, against 9.0e-3 and 11.1 (see
+*Error floor*). **4/8/6 is a valid way to save block RAM:** 81 instead of 85.5
+RAMB36 at Nh = 64 with a hard read, and narrower lanes and rotators, about 12%
+less lane logic. At RBER 0.0065 and below, both had no frame errors in the
+runs so far: 1 M frames per point for 4/8/6, 200 k for 5/9/7. The narrow
+widths only give up margin at the waterfall edge, and a few percent of
+iterations there. The model, vectors and RTL tables are parameterised by the
+widths, so switching only needs regenerated vectors (`qcldpc vectors
+--ch-bits 4 --app-bits 8 --c2v-bits 6`). With a 4-bit channel the default LUT
+is ±7 (hard read) or 7,5,3,1,−1,−3,−5,−7 (3-bit read).
 
 ## Throughput target: 400 Mbit/s (USB 2)
 
@@ -182,33 +203,35 @@ the architecture:
 * **APP:** all Nh lanes read and write the same address. The "Nh banks" are
   one 2296 × 512 b RAM followed by the rotator, not 64 separate RAMs.
 * **C2V records:** they are read and written once per group, at least 38
-  cycles apart. They go through a 36-bit port in 31 beats: 7 RAMB36 instead
-  of 16 at full width.
+  cycles apart. They go through a narrow port over 34 beats per group (31
+  at 4/8/6): 8 RAMB36 instead of 17 at full width.
 
-Nh = 64, hard read / 3-bit soft read:
+Nh = 64, hard read / 3-bit soft read, default 5/9/7 widths (4/8/6 in
+parentheses):
 
 | memory | shape | RAMB36 |
 |---|---|---|
-| APP 2296 × 512 | 5 × 15 of 512×36 (RAMB18) | 37.5 |
+| APP 2296 × 576 (2296 × 512 at 4/8/6) | 5 × 8 of 512×72 | 40 (37.5) |
 | C2V signs 8732 × 64 | 9 × 2 of 1024×36 | 18 |
-| Q FIFO + read hard decision 78 × 576 | 8 of 512×72 | 8 |
-| C2V records (time-multiplexed) | 7 of 1024×36 | 7 |
+| Q FIFO + read hard decision 78 × 640 (78 × 576) | 9 (8) of 512×72 | 9 (8) |
+| C2V records (time-multiplexed) | 8 of 4096×9, 34 beats (7 of 1024×36, 31 beats) | 8 (7) |
 | input buffer (next page) | | 4 / 12 |
 | output buffer (decoded page) | | 4 |
 | schedule ROM 2183 × 19 | | 2.5 |
-| **total** | | **81 / 89** |
+| **total, 5/9/7 (4/8/6)** | | **85.5 / 93.5 (81 / 89)** |
 
-Nh = 32 needs 75 / 83 and Nh = 128 needs 95 / 103. Logic estimate for Nh = 64,
+At 5/9/7, Nh = 32 needs 76.5 / 84.5 and Nh = 128 needs 102.5 / 110.5. At
+4/8/6 the figures are 75 / 83 and 95 / 103. Logic estimate for Nh = 64,
 not synthesised: about 100 LUTs and 80 FFs per lane, about 3 k LUTs for the
 two rotators (4:1 mux per LUT, 3 levels) and 1–2 k for control. That's
 roughly 11 k LUTs and 9 k FFs, and needs no DSPs.
 
 | part | RAMB36 | LUTs | decoder (Nh = 64) uses |
 |---|---|---|---|
-| XC7A75T | 105 | 47 k | 77% / 85% of block RAM: tight next to a NAND and USB controller and the encoder |
-| **XC7A100T** | 135 | 63 k | 60% / 66% |
-| **XC7K70T** | 135 | 41 k | 60% / 66% |
-| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 27% |
+| XC7A75T | 105 | 47 k | 81% / 89% of block RAM (77% / 85% at 4/8/6): tight next to a NAND and USB controller and the encoder |
+| **XC7A100T** | 135 | 63 k | 63% / 69% (60% / 66%) |
+| **XC7K70T** | 135 | 41 k | 63% / 69% (60% / 66%) |
+| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 29% |
 
 **Clock and lanes.** Block RAM isn't the limit. The datapath is short:
 subtract, saturate, 5-bit min compare, 4:1-mux rotator stages. 200 MHz is a
@@ -311,6 +334,61 @@ iterations only cost time on the rare failing page, so **the default limit is
 now 30**. Results elsewhere in this README marked "max 20" were measured
 before the change. Average iterations are unaffected, because only frames
 still failing at 20 use the extra ten.
+
+**Second Windows campaign (max 30 iterations, chain fix on):**
+
+| hard read 4/8/6 | RBER 0.0065 | 0.006 | 0.0055 |
+|---|---|---|---|
+| frames | 1 000 000 | 1 000 000 | 1 000 000 |
+| failures of any kind | 0 | 0 | 0 |
+| avg iterations | 6.39 | 5.46 | 4.79 |
+
+That makes FER < 3e-6 (95%) from RBER 0.0065 down.
+
+Quantisation at the waterfall edge, RBER 0.0075 (4/8/6 measured here; the
+others in the campaign):
+
+| widths ch/APP/C2V | FER | avg iterations | RAMB36 (Nh = 64, hard read) |
+|---|---|---|---|
+| 4/8/6 (default) | 9.0e-3 | 11.1 | 81 |
+| 5/9/7 | 1.3e-3 | 9.4 | 85.5 |
+| float, α = 0.8 | 4.0e-3 | 10.8 | — |
+
+At RBER 0.007 and 0.0065, 5/9/7 had 0 failures in 200 k frames each, and float
+had 1 failure at 0.007.
+
+3-bit soft read (fixed linear LUT): FER 1.8e-2 at raw BER 1.67% (4.0 dB), and 0
+in 200 k frames at 1.57%, 1.48% and 1.38%.
+
+Parity chains, 20 000 frames per k: without the fix, P(fail | 3) = 5e-5,
+P(fail | 4) = 1.6–2.6%, and P(fail | k ≥ 5) = 1. The floor would be
+1.1e-7 / 3.1e-7 / 7.1e-7 at RBER 0.004 / 0.005 / 0.006. With the fix, 3
+failures remained in 360 k planted frames, an estimate ≤ 5e-12.
+
+`tsearch` with 8 trials per column again found nothing below a = 7: 7 failures
+at a = 7 and 11 at a = 8. Almost all were the same structure: **info column
+455, which has shift 42 in both layers 8 and 13.** Its bit at offset j touches
+rows (8, j−42) and (13, j−42), the ends of a 5-bit parity chain, so bit plus
+chain is a (6, 2) trapping set. 11 info columns repeat a shift; 455 has the
+shortest chain. Importance sampling of 455 at RBER 0.006 (k of its 6 bits
+wrong plus noise): 0/1500 failures for k ≤ 4, 3/1500 for k = 5, 86/1500 for
+k = 6, so about 2e-11 in all. It's negligible, but the construction can
+forbid repeated shifts within a column at no cost.
+
+**Construction change:** the default code is now built with
+`distinct_shifts`, so no info column repeats a shift. Its girth is still 8 and
+its rate and degrees are unchanged. On it, `tsearch` (1 trial per column,
+clusters of up to 10 bits) finds no failing cluster below a = 8. The smallest
+failures left are column-kb parity structures of 8 or more bits, around
+p⁸ ≈ 1e-18 per pattern. Unless noted, the measurements in this section were
+made on the previous code (commit c078fa0, at the widths stated), which is
+statistically equivalent; the code file is in git history.
+
+**Low-weight codewords:** an exhaustive check (517 × 517 × 256 combinations)
+finds no codeword made of one or two info bits plus parity-chain segments,
+on both the previous and the current code. So
+every codeword has at least three info bits, and the dual-diagonal structure
+adds no low-weight codewords of its own.
 
 ## Early termination
 

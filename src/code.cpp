@@ -111,7 +111,7 @@ QcCode QcCode::build(const BuildParams& p, std::string* log) {
   std::mt19937_64 rng(p.seed);
   constexpr long W4 = 1L << 24;
   std::vector<long> cost(z);
-  long residual6 = 0, residual4 = 0;
+  long residual6 = 0, residual4 = 0, repeated = 0;
   for (int c = 0; c < kb; ++c) {
     std::vector<int> rows;
     for (int k = 0; k < p.dv; ++k) {
@@ -138,6 +138,7 @@ QcCode QcCode::build(const BuildParams& p, std::string* log) {
         B.paths(rows[i], rows[k], c, [&](int f, bool is4) {
           if (is4 || p.minimize6) cost[mod(long(sa) - f, z)] += is4 ? W4 : 1;
         });
+        if (p.distinct_shifts) cost[sa] += W4;  // as costly as a 4-cycle
       }
       long best = -1;
       int pick = 0, ties = 0;
@@ -149,6 +150,7 @@ QcCode QcCode::build(const BuildParams& p, std::string* log) {
         }
       }
       sh[k] = pick;
+      for (int i = 0; i < k; ++i) repeated += sh[i] == pick;
       residual4 += best / W4;
       residual6 += best % W4;
     }
@@ -165,7 +167,7 @@ QcCode QcCode::build(const BuildParams& p, std::string* log) {
   if (log) {
     std::ostringstream os;
     os << "construction: residual 4-cycle paths " << residual4 << ", 6-cycle paths " << residual6
-       << " (greedy cost, info columns)\n";
+       << " (greedy cost, info columns), repeated column shifts " << repeated << "\n";
     *log += os.str();
   }
   return q;

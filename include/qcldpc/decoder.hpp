@@ -65,9 +65,9 @@ enum class EtMode { Sweep, Flags, FlagsCheck, Syndrome };
 
 struct FixedConfig {
   int nh = 64;          // parallel CN lanes; must divide z (64: 400 Mbit/s target, see README)
-  int ch_bits = 4;      // channel LLR width (signed, symmetric)
-  int app_bits = 8;     // APP / Q width
-  int c2v_bits = 6;     // C2V width incl. sign (magnitude <= 2^(c2v_bits-1)-1)
+  int ch_bits = 5;      // channel LLR width (signed, symmetric); 5/9/7 default, 4/8/6 saves BRAM (README)
+  int app_bits = 9;     // APP / Q width
+  int c2v_bits = 7;     // C2V width incl. sign (magnitude <= 2^(c2v_bits-1)-1)
   int norm_num = 3;     // if > 0: normalised min-sum m' = (m * norm_num) >> norm_shift
   int norm_shift = 2;   //   default 3/4  (m - (m >> 2) in hardware)
   int offset = 1;       // used when norm_num == 0: offset min-sum m' = max(m - offset, 0)

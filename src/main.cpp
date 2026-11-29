@@ -56,9 +56,9 @@ code options (used when --code is not given)
 
 fixed-point decoder options
   --nh N               parallel CN lanes, must divide z         [64]
-  --ch-bits N          channel LLR bits                         [4]
-  --app-bits N         APP bits                                 [8]
-  --c2v-bits N         C2V bits incl. sign                      [6]
+  --ch-bits N          channel LLR bits                         [5]
+  --app-bits N         APP bits                                 [9]
+  --c2v-bits N         C2V bits incl. sign                      [7]
   --norm N/S           normalised min-sum m*N>>S                [3/2 = 0.75]
   --offset N           use offset min-sum with offset N instead of --norm
   --iters N            max iterations                           [30]
@@ -159,9 +159,9 @@ QcCode get_code(const Args& a) {
 FixedConfig get_fixed(const Args& a) {
   FixedConfig c;
   c.nh = int(a.num("nh", 64));
-  c.ch_bits = int(a.num("ch-bits", 4));
-  c.app_bits = int(a.num("app-bits", 8));
-  c.c2v_bits = int(a.num("c2v-bits", 6));
+  c.ch_bits = int(a.num("ch-bits", 5));
+  c.app_bits = int(a.num("app-bits", 9));
+  c.c2v_bits = int(a.num("c2v-bits", 7));
   if (a.has("offset")) {
     c.norm_num = 0;
     c.offset = int(a.num("offset", 1));

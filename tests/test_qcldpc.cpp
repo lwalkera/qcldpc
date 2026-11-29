@@ -194,7 +194,11 @@ static void test_llr_lut(const QcCode& q) {
   CHECK(default_llr_lut(1, 4) == std::vector<int>({7, -7}));
   CHECK(default_llr_lut(3, 4) == std::vector<int>({7, 5, 3, 1, -1, -3, -5, -7}));
   CHECK(parse_llr_lut("3,-2,0") == std::vector<int>({3, -2, 0}));
+  CHECK(default_llr_lut(3, 5) == std::vector<int>({15, 11, 6, 2, -2, -6, -11, -15}));  // default widths
   FixedConfig bad;
+  bad.ch_bits = 4;
+  bad.app_bits = 8;
+  bad.c2v_bits = 6;
   bad.read_bits = 3;
   bad.llr_lut = {7, -7};
   CHECK(throws([&] { FixedDecoder d(q, bad); }));    // wrong size
@@ -445,7 +449,7 @@ static void test_vectors(const QcCode& q, int nh, int plant_chain = 0) {
   fs::remove_all(dir);
   VectorConfig vc;
   vc.dec.nh = nh;
-  vc.dec.max_iter = 8;
+  vc.dec.max_iter = plant_chain ? 30 : 8;  // planted chains need the default budget to reach the fix
   vc.pipe.nh = nh;
   vc.dec.schedule = optimize_schedule(q, vc.pipe);
   vc.points = {0, 0.01, 0.05};  // noiseless, correctable, (likely) failing
@@ -636,6 +640,23 @@ static void test_bram7(const QcCode& q) {
   std::printf("ok\n");
 }
 
+// Construction: no info column repeats a shift (distinct_shifts), which
+// removes the (1 + |a-b|, 2) info-bit + parity-chain trapping sets.
+static void test_distinct_shifts(const QcCode& q) {
+  std::printf("distinct shifts per info column: ");
+  std::vector<std::vector<int>> sh(q.kb);
+  for (const auto& L : q.layers)
+    for (const Edge& e : L)
+      if (e.col < q.kb) sh[e.col].push_back(e.shift);
+  int rep = 0;
+  for (auto& v : sh) {
+    std::sort(v.begin(), v.end());
+    rep += std::adjacent_find(v.begin(), v.end()) != v.end();
+  }
+  CHECK(rep == 0);
+  std::printf("ok\n");
+}
+
 int main() {
   QcCode s = small_code();
   std::printf("%s", s.summary().c_str());
@@ -668,6 +689,7 @@ int main() {
   test_corrects(big, 0.004, 3, true);
   test_pipeline(big, 64, true);
   test_bram7(big);
+  test_distinct_shifts(big);
 
   std::printf(g_fail ? "\n%d CHECK(S) FAILED\n" : "\nall tests passed\n", g_fail);
   return g_fail ? 1 : 0;
