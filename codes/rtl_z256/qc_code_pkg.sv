@@ -17,4 +17,10 @@ package qc_code_pkg;
   localparam int W_DEG      = 6;
   // schedule.mem word: {last_in_layer[1], col[W_COL], shift[W_SHIFT]}
   localparam int W_SCHED    = 19;
+  // enc_columns.mem: one line per info column, ENC_DV entries, entry 0 in
+  // the low bits; entry = {valid[1], layer[W_LAYER], shift[W_SHIFT]}
+  localparam int W_LAYER    = 6;
+  localparam int ENC_DV     = 4;
+  localparam int W_ENC_ENTRY = 15;
+  localparam int W_ENC_WORD = 60;
 endpackage

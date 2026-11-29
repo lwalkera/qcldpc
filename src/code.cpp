@@ -330,6 +330,15 @@ void QcCode::export_rtl(const std::string& dir) const {
   const int wsh = std::max(1, clog2(z));
   const int wdeg = clog2(max_row_degree() + 1);
   const int wword = 1 + wcol + wsh;
+  // Encoder column ROM: per info column, its (layer, shift) pairs.
+  const int wlay = std::max(1, clog2(mb));
+  std::vector<std::vector<Edge>> info_cols(kb);  // Edge.col holds the layer here
+  for (int l = 0; l < mb; ++l)
+    for (const Edge& e : layers[l])
+      if (e.col < kb) info_cols[e.col].push_back({l, e.shift});
+  int enc_dv = 0;
+  for (const auto& v : info_cols) enc_dv = std::max(enc_dv, int(v.size()));
+  const int went = 1 + wlay + wsh;
 
   {
     std::ofstream f(fs::path(dir) / "qc_code_pkg.sv");
@@ -352,6 +361,12 @@ void QcCode::export_rtl(const std::string& dir) const {
       << "  localparam int W_DEG      = " << wdeg << ";\n"
       << "  // schedule.mem word: {last_in_layer[1], col[W_COL], shift[W_SHIFT]}\n"
       << "  localparam int W_SCHED    = " << wword << ";\n"
+      << "  // enc_columns.mem: one line per info column, ENC_DV entries, entry 0 in\n"
+      << "  // the low bits; entry = {valid[1], layer[W_LAYER], shift[W_SHIFT]}\n"
+      << "  localparam int W_LAYER    = " << wlay << ";\n"
+      << "  localparam int ENC_DV     = " << enc_dv << ";\n"
+      << "  localparam int W_ENC_ENTRY = " << went << ";\n"
+      << "  localparam int W_ENC_WORD = " << went * enc_dv << ";\n"
       << "endpackage\n";
   }
   {
@@ -364,6 +379,24 @@ void QcCode::export_rtl(const std::string& dir) const {
         std::snprintf(buf, sizeof buf, "%0*llx\n", hexd, (unsigned long long)w);
         f << buf;
       }
+  }
+  {
+    std::ofstream f(fs::path(dir) / "enc_columns.mem");
+    const int bits = went * enc_dv, hexd = (bits + 3) / 4;
+    for (const auto& v : info_cols) {
+      std::vector<uint8_t> w(size_t(hexd) * 4, 0);  // LSB-first bits
+      for (size_t k = 0; k < v.size(); ++k) {
+        const uint64_t ent = (uint64_t(1) << (wlay + wsh)) | (uint64_t(v[k].col) << wsh) | uint64_t(v[k].shift);
+        for (int b = 0; b < went; ++b) w[k * went + b] = uint8_t((ent >> b) & 1);
+      }
+      std::string line(hexd, '0');
+      for (int d = 0; d < hexd; ++d) {
+        int x = 0;
+        for (int b = 0; b < 4; ++b) x |= w[size_t(d) * 4 + b] << b;
+        line[hexd - 1 - d] = "0123456789abcdef"[x];
+      }
+      f << line << '\n';
+    }
   }
   {
     std::ofstream f(fs::path(dir) / "layer_degree.mem");

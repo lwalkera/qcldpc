@@ -118,7 +118,7 @@ With info blocks u_c and rot(v, s)[i] = v[(i + s) mod z]:
 This is the Richardson–Urbanke structure with a gap of one block, so there is
 no dense matrix anywhere.
 
-### 3.2 Hardware (proposed; RTL not yet written)
+### 3.2 Hardware (implemented: `rtl/enc/`, see `rtl/README.md`)
 
 ```mermaid
 flowchart LR
@@ -687,8 +687,10 @@ The contract has six parts:
 * **Soft-read calibration on a device.** The defaults (0.4σ, 15,10,6,2) are
   tuned on the AWGN model. Real threshold placement and LUT values need
   characterisation data. Section 6.6 shows how sensitive both are.
-* **RTL.** Encoder first, then decoder: lanes, rotators, memories, schedule
-  control, early-termination FSM, chain-fix FSM. Verification against
+* **RTL.** The encoder is implemented and verified bit-exact in Verilator
+  (`rtl/README.md`): AXI4-Stream in and out, APB3 registers, debug counters.
+  Next is the decoder: lanes, rotators, memories, schedule control,
+  early-termination FSM, chain-fix FSM. It will be verified against
   `qcldpc vectors` in Verilator.
 * **Real channel.** Asymmetric and retention/disturb error models, and soft-
   read threshold and LUT calibration. Current error rates assume BSC/AWGN

@@ -598,6 +598,9 @@ src/             code.cpp (construction, cycles, I/O, RTL export) encoder.cpp de
 tests/           test_qcldpc.cpp
 tb/              vec_replay_tb.sv, run_vectors.sh (Verilator replay of a vector set)
 docs/            architecture.md, figures/ (make_figures.py regenerates the SVG charts)
+rtl/             SystemVerilog: encoder (AXI4-Stream + APB3, verified), common FIFO and
+                 debug counters; see rtl/README.md
+tb/              also enc_tb.sv, run_enc.sh, run_enc_regress.sh (encoder RTL testbench)
 codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem,
                  sched_nh64.mem, group_start_nh64.mem, qc_sched_nh64_pkg.sv)
 ```
@@ -607,6 +610,6 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
 1. Error floor: fold in the Windows campaign (deep FER, 5/9/7-bit and float
    comparison, soft read, larger `chains` / `tsearch` runs). Classify its
    failure logs with `qcldpc replay`.
-2. RTL: encoder, then decoder datapath (lane CNU, rotator, RAM banks, control
-   from `sched_nh64.mem` and `group_start_nh64.mem`), checked against
-   `qcldpc vectors`.
+2. RTL: the encoder is done (`rtl/README.md`). Next is the decoder datapath
+   (lane CNU, rotator, RAM banks, control from `sched_nh64.mem` and
+   `group_start_nh64.mem`), checked against `qcldpc vectors`.
