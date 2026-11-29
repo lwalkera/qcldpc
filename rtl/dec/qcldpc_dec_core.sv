@@ -22,6 +22,11 @@
 // Frame: LOAD (read patterns -> LLR LUT -> APP RAM) -> layers with early
 // termination and read-only check passes -> chain fix if not converged ->
 // OUTPUT (hard decisions of the info bits, then one status beat with tlast).
+// The next frame's LOAD runs during OUTPUT: the output pass reads the APP RAM
+// column by column and the loader writes each info column after it has been
+// read, so a page's load and the previous page's output take one pass. With
+// page-sized stream buffers in front and behind (qcldpc_dec_top), the only
+// time per page outside decoding is that pass, about NB * G clocks.
 // Status beat: [15:0] layers processed, [16] converged, [17] rescued by the
 // chain fix, [31:24] check passes (saturating at 255).
 module qcldpc_dec_core
@@ -47,9 +52,11 @@ module qcldpc_dec_core
   input  logic              clk,
   input  logic              rst_n,
   input  logic              enable,            // gates acceptance of a new frame
-  // configuration (sampled at frame start)
-  input  logic              cfg_soft,          // 0: 1-bit hard read, 1: 3-bit soft read
-  input  logic [8*CH_W-1:0] cfg_lut,           // entry p at [p*CH_W +: CH_W], two's complement
+  // configuration
+  input  logic              cfg_soft,          // read mode of the frame whose first beat is on s_t*
+                                               // (0: 1-bit hard, 1: 3-bit soft), sampled with that beat
+  input  logic [2*CH_W-1:0] cfg_lut_hard,      // entry p at [p*CH_W +: CH_W], two's complement
+  input  logic [8*CH_W-1:0] cfg_lut_soft,      // used while a frame of that mode loads
   input  logic [7:0]        cfg_iter_hard,
   input  logic [7:0]        cfg_iter_soft,
   input  logic [6:0]        cfg_et_k,
@@ -67,8 +74,10 @@ module qcldpc_dec_core
   output logic              m_tlast,
   // status
   output logic              busy,
-  output logic [1:0]        phase,             // 0 idle, 1 load, 2 decode (incl. chain fix), 3 output
+  output logic [1:0]        phase,             // 0 idle, 1 load only, 2 decode (incl. chain fix),
+                                               // 3 output (and the next frame's load, overlapped)
   output logic              frame_start,       // pulse: first beat of a frame accepted
+  output logic              dec_start,         // pulse: decoding of a loaded frame starts
   output logic              frame_done,        // pulse: status beat accepted
   output logic              res_converged,
   output logic              res_rescued,
@@ -88,6 +97,7 @@ module qcldpc_dec_core
   output logic [15:0]         tr_check_after,
   output logic [MB-1:0]       tr_check_mask,
   output logic [MB-1:0]       tr_check_pass,
+  output logic                tr_dec_end,        // decoding (and chain fix) of a frame is over
   output logic                tr_post,
   output logic [WA-1:0]       tr_post_addr,
   output logic [WNH-1:0]      tr_post_bank
@@ -178,48 +188,73 @@ module qcldpc_dec_core
 
   // ================================================================ state
   typedef enum logic [5:0] {
-    S_IDLE, S_LOAD, S_LOAD_WR, S_INIT, S_RUN, S_DEC_END,
+    S_IDLE, S_INIT, S_RUN, S_DEC_END,
     S_CF_GO, S_CF_WAIT, S_CF_SCAN, S_CF_SORT, S_CF_CAND, S_CF_BUILD, S_CF_TOG, S_CF_PSORT,
     S_CF_PCHK, S_CF_FGEN, S_CF_FRD, S_CF_FWR, S_CF_URD, S_CF_UWR, S_CF_NEXTC, S_CF_POST,
-    S_OUT_START, S_OUT_RD, S_OUT_LAST, S_OUT_BEATS, S_OUT_STATUS
+    S_OUT_START, S_OUT
   } state_t;
   state_t state;
 
-  logic       rd_soft;                 // latched read mode
-  logic [7:0] iter_limit;
+  logic       rd_soft;                 // read mode of the frame being loaded
+  logic [7:0] iter_limit;              // its iteration limit
 
-  // ================================================================ load
+  // ================================================================ loader
+  // Runs whenever the decoder is not decoding: while idle, and while the
+  // previous frame is output (the two passes share the APP RAM's two ports:
+  // the output reads, the loader writes). Read patterns go through a gearbox
+  // into one of two column assemblers (CK patterns per chunk, CPC chunks per
+  // block column); the other assembler is written to the APP RAM through the
+  // LUT, G words per column. A column holding info bits is written only after
+  // the output pass has read it.
   logic [BUF_W-1:0]  gb;
   logic [WBUF-1:0]   gb_cnt;
   logic [$clog2(NCHUNK+1)-1:0] chunk;
   logic [$clog2(CPC+1)-1:0]    chunk_in_col;
-  logic [APP_W-1:0]  asm_llr [Z];
-  logic [WIB-1:0]    in_beats;
+  logic [2:0]        asm_pat [2][Z];   // read patterns of one block column, two buffers
+  logic              asm_sh  [2][CPC]; // chunk is shortened (loaded as +APP_MAX)
+  logic              asm_full[2];
+  logic              ab_fill, ab_wr;   // assembler being filled / written
   logic [WG:0]       ld_a;
-  logic [$clog2(NB+1)-1:0] ld_col;
+  logic [$clog2(NB+1)-1:0] ld_col;     // column being written
+  logic [WIB-1:0]    in_beats;
+  logic              ld_busy;          // a frame is being received
+  logic              ld_done;          // a frame is fully in the APP RAM, waiting to be decoded
+  logic              out_pend;         // the output pass has not yet read every info column
+  logic [$clog2(KB+1)-1:0] out_cols;   // info columns the output pass has finished reading
 
-  wire            rb3         = (state == S_IDLE) ? cfg_soft : rd_soft;
+  wire            ld_en       = (state == S_IDLE) || (state == S_OUT);
+  wire            rb3         = ld_busy ? rd_soft : cfg_soft;
   wire [WIB-1:0]  frame_beats = rb3 ? WIB'(MAXBEATS) : WIB'(N_TX / DATA_W);
   wire [WBUF-1:0] chunk_bits  = rb3 ? WBUF'(3 * CK) : WBUF'(CK);
   wire chunk_short = (chunk >= $bits(chunk)'(SH_LO)) && (chunk < $bits(chunk)'(SH_HI));
-  wire can_emit    = (state == S_LOAD) && (chunk < $bits(chunk)'(NCHUNK)) && (chunk_short || gb_cnt >= chunk_bits);
+  wire can_emit    = ld_en && ld_busy && !asm_full[ab_fill] && (chunk < $bits(chunk)'(NCHUNK)) &&
+                     (chunk_short || gb_cnt >= chunk_bits);
   wire [WBUF-1:0] gb_after = (can_emit && !chunk_short) ? gb_cnt - chunk_bits : gb_cnt;
   wire load_room = ({1'b0, gb_after} + (WBUF+1)'(DATA_W)) <= (WBUF+1)'(BUF_W);
-  assign s_tready = enable && ((state == S_IDLE) || (state == S_LOAD && in_beats != frame_beats && load_room));
+  assign s_tready = ld_en && !ld_done &&
+                    (ld_busy ? (in_beats != frame_beats && load_room) : enable);
   wire accept       = s_tvalid && s_tready;
-  wire last_in_beat = (state == S_IDLE) ? (frame_beats == WIB'(1)) : (in_beats == frame_beats - WIB'(1));
+  wire last_in_beat = ld_busy ? (in_beats == frame_beats - WIB'(1)) : (frame_beats == WIB'(1));
   assign err_tlast_early   = accept && s_tlast && !last_in_beat;
   assign err_tlast_missing = accept && !s_tlast && last_in_beat;
-  assign frame_start       = accept && (state == S_IDLE);
+  assign frame_start       = accept && !ld_busy;
+  // APP write of word (ld_col, ld_a): its assembler is full, and for an info
+  // column the output pass has read it (a registered count, so its last read
+  // was at least one clock earlier)
+  wire ld_wr = ld_en && asm_full[ab_wr] &&
+               (!out_pend || ld_col >= $bits(ld_col)'(KB) || $bits(ld_col)'(out_cols) > ld_col);
 
-  logic [APP_W-1:0] chunk_llr [CK];
+  // LUT, applied as a column is written
+  logic [APP_W-1:0] ld_word [NH];
   always_comb begin
-    for (int p = 0; p < CK; p++) begin
-      logic [2:0]      pat;
-      logic [CH_W-1:0] lv;
-      pat = rd_soft ? gb[3*p +: 3] : {2'b00, gb[p]};
-      lv  = cfg_lut[CH_W * int'(pat) +: CH_W];
-      chunk_llr[p] = chunk_short ? APP_W'(APP_MAX) : APP_W'($signed(lv));
+    for (int b = 0; b < NH; b++) begin
+      int               j;
+      logic [2:0]       pat;
+      logic [CH_W-1:0]  lv;
+      j   = int'(ld_a) + G * b;
+      pat = rd_soft ? asm_pat[ab_wr][j] : {2'b00, asm_pat[ab_wr][j][0]};
+      lv  = rd_soft ? cfg_lut_soft[CH_W * int'(pat) +: CH_W] : cfg_lut_hard[CH_W * int'(pat[0]) +: CH_W];
+      ld_word[b] = asm_sh[ab_wr][j / CK] ? APP_W'(APP_MAX) : APP_W'($signed(lv));
     end
   end
 
@@ -439,41 +474,54 @@ module qcldpc_dec_core
   end
   wire rs_acc = re_acc && (state != S_CF_GO) && (et_state != E_CHK_GO);
 
-  // ================================================================ output state
-  logic [$clog2(KB+1)-1:0]        oc;
-  logic [WG:0]                    oa;
-  logic [Z-1:0]                   obits;
+  // ================================================================ output pass
+  // Reads the G words of each info column (APP signs) into one of two column
+  // buffers while the other is sent, DATA_W bits per beat; then one status beat.
+  logic [$clog2(KB+1)-1:0]        or_col;        // read side: column, word
+  logic [WG:0]                    or_a;
+  logic                           or_buf;
+  logic                           orv, orv_last, orv_buf;   // read data arriving this cycle
+  logic [WG-1:0]                  orv_a;
+  logic [Z-1:0]                   obits [2];
+  logic                           obuf_full [2];
+  logic                           oe_buf;        // send side
   logic [$clog2(OBPB+1)-1:0]      ob;
   logic [$clog2(OUT_BEATS+1)-1:0] obeats;
+  logic                           o_status;      // all info beats sent: status beat next
+  // the send side's last beat of a buffer: the read side may refill it from this
+  // cycle on (its first capture lands a clock later)
+  wire  o_beat      = m_tvalid && m_tready && !o_status;
+  wire  o_buf_last  = o_beat && (ob == $bits(ob)'(OBPB - 1) || obeats + 1'b1 == $bits(obeats)'(OUT_BEATS));
+  wire  or_iss = (state == S_OUT) && (or_col < $bits(or_col)'(KB)) &&
+                 (!obuf_full[or_buf] || (o_buf_last && oe_buf == or_buf));
 
-  // ================================================================ combinational outputs
   always_comb begin
     m_tvalid = 1'b0;
     m_tdata  = '0;
     m_tlast  = 1'b0;
-    if (state == S_OUT_BEATS) begin
-      m_tvalid = 1'b1;
-      m_tdata  = obits[DATA_W * int'(ob) +: DATA_W];
-    end else if (state == S_OUT_STATUS) begin
+    if (state == S_OUT && o_status) begin
       m_tvalid       = 1'b1;
       m_tdata[15:0]  = layers_done;
       m_tdata[16]    = converged;
       m_tdata[17]    = rescued;
       m_tdata[31:24] = (checks > 16'd255) ? 8'd255 : checks[7:0];
       m_tlast        = 1'b1;
+    end else if (state == S_OUT && obuf_full[oe_buf]) begin
+      m_tvalid = 1'b1;
+      m_tdata  = obits[oe_buf][DATA_W * int'(ob) +: DATA_W];
     end
   end
-  assign frame_done    = (state == S_OUT_STATUS) && m_tready;
-  assign busy          = state != S_IDLE;
+  assign frame_done    = (state == S_OUT) && o_status && m_tready;
+  assign dec_start     = state == S_INIT;
+  assign busy          = (state != S_IDLE) || ld_busy || ld_done;
   assign res_converged = converged;
   assign res_rescued   = rescued;
   assign res_layers    = layers_done;
   assign res_checks    = checks;
   always_comb begin
     case (state)
-      S_IDLE:                     phase = 2'd0;
-      S_LOAD, S_LOAD_WR:          phase = 2'd1;
-      S_OUT_START, S_OUT_RD, S_OUT_LAST, S_OUT_BEATS, S_OUT_STATUS: phase = 2'd3;
+      S_IDLE:                     phase = (ld_busy || ld_done) ? 2'd1 : 2'd0;
+      S_OUT_START, S_OUT:         phase = 2'd3;
       default:                    phase = 2'd2;
     endcase
   end
@@ -485,10 +533,10 @@ module qcldpc_dec_core
     app_waddr = waddr2;
     app_wdata = rot_banks_l(lane_a, wrot2);
     v         = app_rdata[APP_W * int'(fl_bank) +: APP_W];
-    if (state == S_LOAD_WR) begin
+    if (ld_wr) begin
       app_we    = 1'b1;
       app_waddr = WA'(ld_col) * WA'(G) + WA'(ld_a);
-      for (int b = 0; b < NH; b++) app_wdata[b*APP_W +: APP_W] = asm_llr[int'(ld_a) + G * b];
+      for (int b = 0; b < NH; b++) app_wdata[b*APP_W +: APP_W] = ld_word[b];
     end else if (wv2) begin
       app_we = 1'b1;
     end else if (state == S_CF_FWR || state == S_CF_UWR) begin
@@ -510,9 +558,9 @@ module qcldpc_dec_core
     end else if (state == S_CF_FRD || state == S_CF_URD) begin
       app_re    = 1'b1;
       app_raddr = fl_addr;
-    end else if (state == S_OUT_RD) begin
+    end else if (or_iss) begin
       app_re    = 1'b1;
-      app_raddr = WA'(oc) * WA'(G) + WA'(oa);
+      app_raddr = WA'(or_col) * WA'(G) + WA'(or_a);
     end
   end
 
@@ -522,6 +570,7 @@ module qcldpc_dec_core
   assign tr_app_data  = app_wdata;
   assign tr_rec_we    = w_start;
   assign tr_rec_data  = rec_wr[w_head];
+  assign tr_dec_end   = state == S_OUT_START;
   assign tr_post      = (state == S_CF_POST) && (fi < n_fl);
   assign tr_post_addr = fl_addr;
   assign tr_post_bank = fl_bank;
@@ -554,7 +603,6 @@ module qcldpc_dec_core
         slot_busy[s]  <= 1'b0;
         slot_ready[s] <= 1'b0;
       end
-      if (!rst_n) gb_cnt <= '0;
       if (run_init) begin
         layers_done <= '0;
         checks      <= '0;
@@ -817,23 +865,6 @@ module qcldpc_dec_core
       end
     end
 
-    // ---------------------------------------------------- load gearbox (independent of run_init)
-    if (rst_n && (state == S_LOAD || state == S_IDLE)) begin
-      logic [BUF_W-1:0] g;
-      logic [WBUF-1:0]  c;
-      g = gb;
-      c = gb_cnt;
-      if (can_emit && !chunk_short) begin
-        g = g >> chunk_bits;
-        c = c - chunk_bits;
-      end
-      if (accept) begin
-        g = g | (BUF_W'(s_tdata) << c);
-        c = c + WBUF'(DATA_W);
-      end
-      gb     <= g;
-      gb_cnt <= c;
-    end
   end
 
   wire dec_done = (dec_stop || (et_n == limit_layers && !et_busy)) && !p_run && !v1 && !v2 && !fin &&
@@ -845,38 +876,7 @@ module qcldpc_dec_core
       state <= S_IDLE;
     end else begin
       case (state)
-        // ------------------------------------------------ load
-        S_IDLE: if (accept) begin
-          rd_soft      <= cfg_soft;
-          iter_limit   <= ((cfg_soft ? cfg_iter_soft : cfg_iter_hard) == 8'd0) ? 8'd1
-                                                                              : (cfg_soft ? cfg_iter_soft : cfg_iter_hard);
-          in_beats     <= WIB'(1);
-          chunk        <= '0;
-          chunk_in_col <= '0;
-          ld_col       <= '0;
-          state        <= S_LOAD;
-        end
-        S_LOAD: begin
-          if (accept) in_beats <= in_beats + WIB'(1);
-          if (can_emit) begin
-            for (int p = 0; p < CK; p++) asm_llr[int'(chunk_in_col) * CK + p] <= chunk_llr[p];
-            chunk <= chunk + 1'b1;
-            if (chunk_in_col == $bits(chunk_in_col)'(CPC - 1)) begin
-              chunk_in_col <= '0;
-              ld_a         <= '0;
-              state        <= S_LOAD_WR;
-            end else begin
-              chunk_in_col <= chunk_in_col + 1'b1;
-            end
-          end
-        end
-        S_LOAD_WR: begin   // write the G words of block column ld_col
-          ld_a <= ld_a + 1'b1;
-          if (ld_a == $bits(ld_a)'(G - 1)) begin
-            ld_col <= ld_col + 1'b1;
-            state  <= (ld_col == $bits(ld_col)'(NB - 1)) ? S_INIT : S_LOAD;
-          end
-        end
+        S_IDLE: if (ld_done) state <= S_INIT;
         S_INIT: state <= S_RUN;          // engines, scheduler and ET reset in this cycle
         S_RUN:  if (dec_done) state <= S_DEC_END;
         S_DEC_END: begin
@@ -1120,37 +1120,130 @@ module qcldpc_dec_core
         end
 
         // ------------------------------------------------ output
-        S_OUT_START: begin
-          oc     <= '0;
-          oa     <= '0;
-          ob     <= '0;
-          obeats <= '0;
-          state  <= S_OUT_RD;
-        end
-        S_OUT_RD: begin   // read the G words of block column oc, collect APP signs
-          if (oa != '0)
-            for (int b = 0; b < NH; b++) obits[int'(oa) - 1 + G * b] <= app_rdata[b*APP_W + APP_W - 1];
-          if (oa == (WG+1)'(G - 1)) state <= S_OUT_LAST;
-          oa <= oa + 1'b1;
-        end
-        S_OUT_LAST: begin
-          for (int b = 0; b < NH; b++) obits[G - 1 + G * b] <= app_rdata[b*APP_W + APP_W - 1];
-          ob    <= '0;
-          state <= S_OUT_BEATS;
-        end
-        S_OUT_BEATS: if (m_tready) begin
-          obeats <= obeats + 1'b1;
-          ob     <= ob + 1'b1;
-          if (obeats + 1'b1 == $bits(obeats)'(OUT_BEATS)) state <= S_OUT_STATUS;
-          else if (ob == $bits(ob)'(OBPB - 1)) begin
-            oc    <= oc + 1'b1;
-            oa    <= '0;
-            state <= S_OUT_RD;
-          end
-        end
-        S_OUT_STATUS: if (m_tready) state <= S_IDLE;
+        S_OUT_START: state <= S_OUT;
+        S_OUT:       if (frame_done) state <= ld_done ? S_INIT : S_IDLE;
         default: state <= S_IDLE;
       endcase
+    end
+  end
+
+  // ================================================================ sequential: loader
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      gb_cnt   <= '0;
+      ld_busy  <= 1'b0;
+      ld_done  <= 1'b0;
+      asm_full <= '{1'b0, 1'b0};
+      ab_fill  <= 1'b0;
+      ab_wr    <= 1'b0;
+    end else begin
+      if (state == S_INIT) ld_done <= 1'b0;   // the decoder takes the frame
+      // gearbox: beats in, CK-pattern chunks out
+      if (ld_en) begin
+        logic [BUF_W-1:0] g;
+        logic [WBUF-1:0]  c;
+        g = gb;
+        c = gb_cnt;
+        if (can_emit && !chunk_short) begin
+          g = g >> chunk_bits;
+          c = c - chunk_bits;
+        end
+        if (accept) begin
+          g = g | (BUF_W'(s_tdata) << c);
+          c = c + WBUF'(DATA_W);
+        end
+        gb     <= g;
+        gb_cnt <= c;
+      end
+      if (frame_start) begin
+        rd_soft      <= cfg_soft;
+        iter_limit   <= ((cfg_soft ? cfg_iter_soft : cfg_iter_hard) == 8'd0) ? 8'd1
+                                                                            : (cfg_soft ? cfg_iter_soft : cfg_iter_hard);
+        ld_busy      <= 1'b1;
+        in_beats     <= WIB'(1);
+        chunk        <= '0;
+        chunk_in_col <= '0;
+        ld_col       <= '0;
+        ld_a         <= '0;
+      end else if (accept) begin
+        in_beats <= in_beats + WIB'(1);
+      end
+      // a chunk into the assembler being filled
+      if (can_emit) begin
+        for (int p = 0; p < CK; p++)
+          asm_pat[ab_fill][int'(chunk_in_col) * CK + p] <= rd_soft ? gb[3*p +: 3] : {2'b00, gb[p]};
+        asm_sh[ab_fill][int'(chunk_in_col)] <= chunk_short;
+        chunk <= chunk + 1'b1;
+        if (chunk_in_col == $bits(chunk_in_col)'(CPC - 1)) begin
+          chunk_in_col      <= '0;
+          asm_full[ab_fill] <= 1'b1;
+          ab_fill           <= !ab_fill;
+        end else begin
+          chunk_in_col <= chunk_in_col + 1'b1;
+        end
+      end
+      // the other assembler into the APP RAM
+      if (ld_wr) begin
+        ld_a <= ld_a + 1'b1;
+        if (ld_a == $bits(ld_a)'(G - 1)) begin
+          ld_a            <= '0;
+          ld_col          <= ld_col + 1'b1;
+          asm_full[ab_wr] <= 1'b0;
+          ab_wr           <= !ab_wr;
+          if (ld_col == $bits(ld_col)'(NB - 1)) begin
+            ld_busy <= 1'b0;
+            ld_done <= 1'b1;
+          end
+        end
+      end
+    end
+  end
+
+  // ================================================================ sequential: output pass
+  always_ff @(posedge clk) begin
+    if (!rst_n || state == S_OUT_START) begin
+      or_col    <= '0;
+      or_a      <= '0;
+      or_buf    <= 1'b0;
+      orv       <= 1'b0;
+      obuf_full <= '{1'b0, 1'b0};
+      oe_buf    <= 1'b0;
+      ob        <= '0;
+      obeats    <= '0;
+      o_status  <= 1'b0;
+      out_cols  <= '0;
+      out_pend  <= rst_n;    // set at S_OUT_START, cleared once every info column is read
+    end else begin
+      // read side: issue, then capture the APP signs one clock later
+      orv      <= or_iss;
+      orv_a    <= WG'(or_a);
+      orv_buf  <= or_buf;
+      orv_last <= or_a == (WG+1)'(G - 1);
+      if (or_iss) begin
+        or_a <= or_a + 1'b1;
+        if (or_a == (WG+1)'(G - 1)) begin
+          or_a     <= '0;
+          or_col   <= or_col + 1'b1;
+          or_buf   <= !or_buf;
+          out_cols <= out_cols + 1'b1;
+          if (or_col == $bits(or_col)'(KB - 1)) out_pend <= 1'b0;
+        end
+      end
+      if (orv) begin
+        for (int b = 0; b < NH; b++) obits[orv_buf][int'(orv_a) + G * b] <= app_rdata[b*APP_W + APP_W - 1];
+        if (orv_last) obuf_full[orv_buf] <= 1'b1;
+      end
+      // send side
+      if (o_beat) begin
+        obeats <= obeats + 1'b1;
+        ob     <= ob + 1'b1;
+        if (o_buf_last) begin
+          ob                <= '0;
+          obuf_full[oe_buf] <= 1'b0;
+          oe_buf            <= !oe_buf;
+        end
+        if (obeats + 1'b1 == $bits(obeats)'(OUT_BEATS)) o_status <= 1'b1;
+      end
     end
   end
 

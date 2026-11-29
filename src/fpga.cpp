@@ -85,9 +85,13 @@ std::vector<BramItem> bram7_map(const QcCode& q, const FixedConfig& cfg, int qbu
     }
     v.push_back(best);
   }
-  const long in_bits = long(q.n_tx()) * cfg.read_bits;
-  v.push_back(tile("input buffer (" + std::to_string(cfg.read_bits) + "-bit read)", (in_bits + 71) / 72, 72));
-  v.push_back(tile("output buffer", (long(q.info_bits) + 71) / 72, 72));
+  // Page buffers as the RTL builds them (qcldpc_dec_top, 64-bit streams): the
+  // input FIFO holds one page of read patterns ({read mode, tlast, data} per
+  // beat), the output FIFO one decoded page plus its status beat ({tlast, data}).
+  const int dw = 64;
+  const long in_beats = (long(q.n_tx()) * cfg.read_bits + dw - 1) / dw;
+  v.push_back(tile("input FIFO (" + std::to_string(cfg.read_bits) + "-bit page)", in_beats, dw + 2));
+  v.push_back(tile("output FIFO (page + status)", (long(q.info_bits) + dw - 1) / dw + 1, dw + 1));
   v.push_back(tile("schedule ROM", circ, 1 + std::max(1, clog2(q.nb)) + std::max(1, clog2(q.z))));
   return v;
 }

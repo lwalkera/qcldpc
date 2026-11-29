@@ -4,6 +4,19 @@
 //   s_axis (read patterns) -> input FIFO -> qcldpc_dec_core -> output FIFO -> m_axis
 //   (decoded info bytes, then one status beat with tlast)
 //
+// Page buffers: by default each FIFO holds one page (the input FIFO one
+// hard-read page, the output FIFO one decoded page plus its status beat), in
+// block RAM. The source can then send the next page while the current one
+// decodes, and the sink can drain a page while the next one decodes; the core
+// spends only one combined load/output pass per page outside decoding. A
+// depth of 0 removes a FIFO (for example when a DMA engine buffers pages in
+// external memory and streams them at the core's pace); small depths give
+// plain distributed-RAM FIFOs.
+//
+// READ_MODE is sampled when a frame's first beat is accepted on s_axis and
+// travels with the frame through the input FIFO, so frames queued in the
+// buffer keep the mode they were sent with.
+//
 // One clock (aclk) for streams and APB; aresetn is synchronous, active low.
 // The tr_* outputs are the core's trace taps for testbenches; leave them
 // unconnected in a design and they synthesise away.
@@ -15,8 +28,8 @@ module qcldpc_dec_top
   parameter int    CH_W           = 5,
   parameter int    APP_W          = 9,
   parameter int    C2V_W          = 7,
-  parameter int    IN_FIFO_DEPTH  = 64,
-  parameter int    OUT_FIFO_DEPTH = 64,
+  parameter int    IN_FIFO_DEPTH  = N_TX / DATA_W,            // beats; one hard-read page, 0 = none
+  parameter int    OUT_FIFO_DEPTH = INFO_BITS / DATA_W + 1,   // beats; one decoded page + status, 0 = none
   parameter bit    DEBUG          = 1'b1,
   parameter string SCHED_FILE     = "sched_nh64.mem",
   parameter string GSTART_FILE    = "group_start_nh64.mem",
@@ -61,12 +74,16 @@ module qcldpc_dec_top
   output logic [15:0]         tr_check_after,
   output logic [MB-1:0]       tr_check_mask,
   output logic [MB-1:0]       tr_check_pass,
+  output logic                tr_dec_start,
+  output logic                tr_dec_end,
   output logic                tr_post,
   output logic [WA-1:0]       tr_post_addr,
   output logic [WNH-1:0]      tr_post_bank
 );
-  localparam int ILW = $clog2(IN_FIFO_DEPTH + 1);
-  localparam int OLW = $clog2(OUT_FIFO_DEPTH + 1);
+  localparam int ILW = $clog2(IN_FIFO_DEPTH + 2);
+  localparam int OLW = $clog2(OUT_FIFO_DEPTH + 2);
+  localparam int HARD_BEATS = N_TX / DATA_W;
+  localparam int SOFT_BEATS = 3 * N_TX / DATA_W;
 
   // ---------------------------------------------------------------- registers (state)
   logic       ctrl_enable, soft_reset, dbg_clear, ctrl_soft, ctrl_et_en, ctrl_cf_en;
@@ -76,29 +93,54 @@ module qcldpc_dec_top
   logic [7:0] lut_soft [8];
   wire  core_rst_n = aresetn && !soft_reset;
 
-  logic [8*CH_W-1:0] cfg_lut;
+  logic [2*CH_W-1:0] cfg_lut_hard;
+  logic [8*CH_W-1:0] cfg_lut_soft;
   always_comb begin
-    cfg_lut = '0;
-    for (int p = 0; p < 8; p++)
-      cfg_lut[CH_W*p +: CH_W] = ctrl_soft ? lut_soft[p][CH_W-1:0] : ((p < 2) ? lut_hard[p][CH_W-1:0] : '0);
+    for (int p = 0; p < 2; p++) cfg_lut_hard[CH_W*p +: CH_W] = lut_hard[p][CH_W-1:0];
+    for (int p = 0; p < 8; p++) cfg_lut_soft[CH_W*p +: CH_W] = lut_soft[p][CH_W-1:0];
+  end
+
+  // ---------------------------------------------------------------- read-mode tag
+  // Frames are counted by beats on s_axis; each beat carries its frame's mode.
+  logic [$clog2(SOFT_BEATS + 1)-1:0] tag_beats;   // beats of the current frame so far, 0 = between frames
+  logic                              tag_soft;
+  wire  s_acc    = s_axis_tvalid && s_axis_tready;
+  wire  beat_soft = (tag_beats == '0) ? ctrl_soft : tag_soft;
+  always_ff @(posedge aclk) begin
+    if (!core_rst_n) begin
+      tag_beats <= '0;
+      tag_soft  <= 1'b0;
+    end else if (s_acc) begin
+      if (tag_beats == '0) tag_soft <= ctrl_soft;
+      tag_beats <= (tag_beats + 1'b1 == $bits(tag_beats)'(beat_soft ? SOFT_BEATS : HARD_BEATS))
+                   ? '0 : tag_beats + 1'b1;
+    end
   end
 
   // ---------------------------------------------------------------- input FIFO
   logic [DATA_W-1:0] ci_data;
-  logic              ci_valid, ci_ready, ci_last;
+  logic              ci_valid, ci_ready, ci_last, ci_soft;
   logic [ILW-1:0]    ififo_level;
   logic [31:0]       ififo_max, ififo_full;
-  qcldpc_sync_fifo #(.WIDTH(DATA_W + 1), .DEPTH(IN_FIFO_DEPTH), .DEBUG(DEBUG)) u_ififo (
-    .clk(aclk), .rst_n(core_rst_n),
-    .in_valid(s_axis_tvalid), .in_ready(s_axis_tready), .in_data({s_axis_tlast, s_axis_tdata}),
-    .out_valid(ci_valid), .out_ready(ci_ready), .out_data({ci_last, ci_data}),
-    .level(ififo_level), .dbg_clear, .dbg_max_level(ififo_max), .dbg_full_cycles(ififo_full)
-  );
+  if (IN_FIFO_DEPTH > 0) begin : g_ififo
+    qcldpc_sync_fifo #(.WIDTH(DATA_W + 2), .DEPTH(IN_FIFO_DEPTH), .DEBUG(DEBUG)) u_ififo (
+      .clk(aclk), .rst_n(core_rst_n),
+      .in_valid(s_axis_tvalid), .in_ready(s_axis_tready), .in_data({beat_soft, s_axis_tlast, s_axis_tdata}),
+      .out_valid(ci_valid), .out_ready(ci_ready), .out_data({ci_soft, ci_last, ci_data}),
+      .level(ififo_level), .dbg_clear, .dbg_max_level(ififo_max), .dbg_full_cycles(ififo_full)
+    );
+  end else begin : g_no_ififo
+    assign {ci_soft, ci_last, ci_data, ci_valid} = {beat_soft, s_axis_tlast, s_axis_tdata, s_axis_tvalid};
+    assign s_axis_tready = ci_ready;
+    assign ififo_level   = '0;
+    assign ififo_max     = '0;
+    assign ififo_full    = '0;
+  end
 
   // ---------------------------------------------------------------- core
   logic [DATA_W-1:0] co_data;
   logic              co_valid, co_ready, co_last;
-  logic              busy, frame_start, frame_done, res_conv, res_resc, err_early, err_missing;
+  logic              busy, frame_start, dec_start, frame_done, res_conv, res_resc, err_early, err_missing;
   logic [1:0]        phase;
   logic [15:0]       res_layers, res_checks;
   qcldpc_dec_core #(
@@ -106,35 +148,45 @@ module qcldpc_dec_top
     .SCHED_FILE(SCHED_FILE), .GSTART_FILE(GSTART_FILE), .LOFF_FILE(LOFF_FILE), .CMASK_FILE(CMASK_FILE)
   ) u_core (
     .clk(aclk), .rst_n(core_rst_n), .enable(ctrl_enable),
-    .cfg_soft(ctrl_soft), .cfg_lut, .cfg_iter_hard(iter_hard), .cfg_iter_soft(iter_soft),
+    .cfg_soft(ci_soft), .cfg_lut_hard, .cfg_lut_soft, .cfg_iter_hard(iter_hard), .cfg_iter_soft(iter_soft),
     .cfg_et_k(et_k), .cfg_et_en(ctrl_et_en), .cfg_cf_en(ctrl_cf_en),
     .s_tdata(ci_data), .s_tvalid(ci_valid), .s_tready(ci_ready), .s_tlast(ci_last),
     .m_tdata(co_data), .m_tvalid(co_valid), .m_tready(co_ready), .m_tlast(co_last),
-    .busy, .phase, .frame_start, .frame_done, .res_converged(res_conv), .res_rescued(res_resc),
+    .busy, .phase, .frame_start, .dec_start, .frame_done, .res_converged(res_conv), .res_rescued(res_resc),
     .res_layers, .res_checks, .err_tlast_early(err_early), .err_tlast_missing(err_missing),
     .tr_app_we, .tr_app_addr, .tr_app_data, .tr_rec_we, .tr_rec_data,
     .tr_layer_done, .tr_layer_flag, .tr_check, .tr_check_after, .tr_check_mask, .tr_check_pass,
-    .tr_post, .tr_post_addr, .tr_post_bank
+    .tr_dec_end, .tr_post, .tr_post_addr, .tr_post_bank
   );
+  assign tr_dec_start = dec_start;
 
   // ---------------------------------------------------------------- output FIFO
   logic [OLW-1:0] ofifo_level;
   logic [31:0]    ofifo_max, ofifo_full;
-  qcldpc_sync_fifo #(.WIDTH(DATA_W + 1), .DEPTH(OUT_FIFO_DEPTH), .DEBUG(DEBUG)) u_ofifo (
-    .clk(aclk), .rst_n(core_rst_n),
-    .in_valid(co_valid), .in_ready(co_ready), .in_data({co_last, co_data}),
-    .out_valid(m_axis_tvalid), .out_ready(m_axis_tready), .out_data({m_axis_tlast, m_axis_tdata}),
-    .level(ofifo_level), .dbg_clear, .dbg_max_level(ofifo_max), .dbg_full_cycles(ofifo_full)
-  );
+  if (OUT_FIFO_DEPTH > 0) begin : g_ofifo
+    qcldpc_sync_fifo #(.WIDTH(DATA_W + 1), .DEPTH(OUT_FIFO_DEPTH), .DEBUG(DEBUG)) u_ofifo (
+      .clk(aclk), .rst_n(core_rst_n),
+      .in_valid(co_valid), .in_ready(co_ready), .in_data({co_last, co_data}),
+      .out_valid(m_axis_tvalid), .out_ready(m_axis_tready), .out_data({m_axis_tlast, m_axis_tdata}),
+      .level(ofifo_level), .dbg_clear, .dbg_max_level(ofifo_max), .dbg_full_cycles(ofifo_full)
+    );
+  end else begin : g_no_ofifo
+    assign {m_axis_tlast, m_axis_tdata, m_axis_tvalid} = {co_last, co_data, co_valid};
+    assign co_ready    = m_axis_tready;
+    assign ofifo_level = '0;
+    assign ofifo_max   = '0;
+    assign ofifo_full  = '0;
+  end
 
   // ---------------------------------------------------------------- debug counters
   wire  [15:0] l = res_layers;
   logic [31:0] c_in_beats, c_in_stall, c_out_beats, c_out_bp, c_load, c_dec, c_out, c_frame, c_last_frame;
+  logic [31:0] c_period, c_last_period, c_started;
   logic [31:0] c_layers, c_checks, c_conv, c_h0, c_h1, c_h2, c_h3;
   logic        in_frame;
   always_ff @(posedge aclk) begin
     if (!core_rst_n)      in_frame <= 1'b0;
-    else if (frame_start) in_frame <= 1'b1;
+    else if (dec_start)   in_frame <= 1'b1;
     else if (frame_done)  in_frame <= 1'b0;
   end
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c0 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
@@ -151,8 +203,13 @@ module qcldpc_dec_top
     .inc(phase == 2'd2), .value(c_dec));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c6 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
     .inc(phase == 2'd3), .value(c_out));
-  qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c7 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear || frame_start),
+  // decode start -> status beat of one frame, and status beat -> status beat
+  qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c7 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear || dec_start),
     .inc(in_frame), .value(c_frame));
+  qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c11 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear || frame_done),
+    .inc(1'b1), .value(c_period));
+  qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c12 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
+    .inc(frame_start), .value(c_started));
   // per-frame accumulations at frame end
   wire fd = frame_done;
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c8 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
@@ -172,18 +229,24 @@ module qcldpc_dec_top
     .inc(fd && l > 16'(10 * MB)), .value(c_h3));
   if (DEBUG) begin : g_last
     always_ff @(posedge aclk) begin
-      if (!aresetn || dbg_clear) c_last_frame <= '0;
-      else if (frame_done)       c_last_frame <= c_frame + 32'd1;
+      if (!aresetn || dbg_clear) begin
+        c_last_frame  <= '0;
+        c_last_period <= '0;
+      end else if (frame_done) begin
+        c_last_frame  <= c_frame + 32'd1;
+        c_last_period <= c_period + 32'd1;
+      end
     end
   end else begin : g_nolast
-    assign c_last_frame = '0;
+    assign c_last_frame  = '0;
+    assign c_last_period = '0;
     logic unused_dbg;
-    assign unused_dbg = &{1'b0, c_frame};
+    assign unused_dbg = &{1'b0, c_frame, c_period};
   end
 
   // ---------------------------------------------------------------- APB
   localparam logic [31:0] ID      = 32'h5144_4543;   // "QDEC"
-  localparam logic [31:0] VERSION = 32'h0001_0000;
+  localparam logic [31:0] VERSION = 32'h0002_0000;
 
   logic [31:0] frames, frames_failed, frames_rescued, last_result;
   logic        st_err_early, st_err_missing, st_dec_fail, st_frame_done;
@@ -318,6 +381,8 @@ module qcldpc_dec_top
       12'h148: prdata = c_h1;
       12'h14C: prdata = c_h2;
       12'h150: prdata = c_h3;
+      12'h154: prdata = c_last_period;
+      12'h158: prdata = c_started;
       default: prdata = '0;
     endcase
   end

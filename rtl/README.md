@@ -7,23 +7,25 @@ model. The algorithm and architecture are in
 | Block | Status | Top module |
 |---|---|---|
 | Encoder | **implemented, verified** against `qcldpc vectors` | `enc/qcldpc_enc_top.sv` |
-| Decoder | **implemented, verified** bit-exact; first version without read/write overlap (see below) | `dec/qcldpc_dec_top.sv` |
+| Decoder | **implemented, verified** bit-exact: overlapped pipeline, page buffers | `dec/qcldpc_dec_top.sv` |
 
 ```
 rtl/
   common/qcldpc_dbg_cnt.sv     saturating 32-bit debug counter (compiles to 0 when disabled)
-  common/qcldpc_sync_fifo.sv   valid/ready FIFO with level, high-water and full-cycle debug outputs
+  common/qcldpc_sync_fifo.sv   valid/ready FIFO (distributed or block RAM, any depth) with level,
+                               high-water and full-cycle debug outputs
   enc/qcldpc_enc_core.sv       streaming encoder core
   enc/qcldpc_enc_top.sv        AXI4-Stream + APB3 wrapper, output FIFO, registers, debug counters
   dec/qcldpc_dec_lane.sv       one check-node lane: phase-1 / phase-2 arithmetic, min tracking
-  dec/qcldpc_dec_core.sv       decoder core: load, pass engine, ET, check passes, chain fix, output
-  dec/qcldpc_dec_top.sv        AXI4-Stream + APB3 wrapper, input/output FIFOs, registers, debug counters
+  dec/qcldpc_dec_core.sv       decoder core: loader, read/write engines, ET, check passes, chain fix,
+                               output pass (overlapped with the next frame's load)
+  dec/qcldpc_dec_top.sv        AXI4-Stream + APB3 wrapper, page FIFOs, registers, debug counters
   lint.vlt                     Verilator waivers (generated packages only)
 tb/
   enc_tb.sv, run_enc.sh        clocked encoder testbench (Verilator --binary --timing)
   run_enc_regress.sh           lint + testbench across widths, FIFO depths, DEBUG, stall patterns
   dec_tb.sv, run_dec.sh        decoder testbench: core or top, event-by-event trace comparison
-  run_dec_regress.sh           lint + 4 vector sets x {core, top}
+  run_dec_regress.sh           lint + 4 vector sets x {core, top, top0, topsmall}, streamed
 ```
 
 The code-specific parts come from the model and are never hand-edited:
@@ -182,7 +184,8 @@ Bit-exact with `FixedDecoder`. The core implements:
 | `NH` | 64 | lanes (G = Z / NH groups per layer) |
 | `DATA_W` | 64 | stream width, 32 or 64 |
 | `CH_W` / `APP_W` / `C2V_W` | 5 / 9 / 7 | LLR widths (4 / 8 / 6 to save block RAM) |
-| `IN_FIFO_DEPTH`, `OUT_FIFO_DEPTH` | 64, 64 | stream FIFOs, beats |
+| `IN_FIFO_DEPTH` | `N_TX / DATA_W` (2 294) | input FIFO, beats: one hard-read page. `3 * N_TX / DATA_W` holds a soft page. 0: no FIFO. |
+| `OUT_FIFO_DEPTH` | `INFO_BITS / DATA_W + 1` (2 067) | output FIFO, beats: one decoded page and its status beat. 0: no FIFO. |
 | `DEBUG` | 1 | debug counters |
 | `SCHED_FILE`, `GSTART_FILE`, `LOFF_FILE`, `CMASK_FILE` | | ROM images: schedule order, group starts, layer offsets, column-to-layer masks |
 
@@ -190,17 +193,65 @@ Bit-exact with `FixedDecoder`. The core implements:
 * **Input `s_axis`:** one page of read patterns in transmitted order,
   `READ_BITS` (1 or 3, from `CTRL.READ_MODE`) bits per codeword bit, packed
   LSB-first across beats. That is `N_TX · READ_BITS / DATA_W` beats per frame:
-  2 294 for a hard read or 6 882 for a soft read, at 64 bits.
+  2 294 for a hard read or 6 882 for a soft read, at 64 bits. `READ_MODE` is
+  sampled when a frame's first beat is accepted on `s_axis`, and the frame
+  carries it through the input FIFO. The layout is described below under
+  *Read-pattern layout*.
 * **Output `m_axis`:** the decoded info, 16 528 B in byte order (2 066 beats
   at 64 bits), then one status beat with `tlast`. The status beat holds
   [15:0] layers processed, [16] converged, [17] rescued by the chain fix and
   [31:24] check passes. A failed decode still delivers its hard decisions,
   flagged as not converged.
 
+**Read-pattern layout on `s_axis`:**
+* **Codeword bit order:** transmitted order, the same as the encoder output
+  and the NAND page: info bits 0 … 132 223 (16 528 bytes), then the parity
+  block columns kb, kb+1, … (14 592 bits). The 128 shortened bits at the end
+  of the last info block are not sent; the decoder loads them as +APP_MAX (a
+  certain '0').
+* **Packing:** each codeword bit takes `READ_BITS` consecutive stream bits,
+  LSB first. Pattern bit k of codeword bit j is stream bit `READ_BITS·j + k`,
+  and stream bit s is bit `s mod DATA_W` of beat `s / DATA_W` (byte 0 in
+  `tdata[7:0]`). Patterns run straight across beat boundaries. At 64 bits and
+  a 3-bit read, beat 0 holds the patterns of codeword bits 0–20 in
+  `tdata[62:0]` and bit 0 of bit 21's pattern in `tdata[63]`. Beat 1 starts
+  with that pattern's bits 1–2. Patterns realign with beats every 3 beats
+  (64 codeword bits). A hard read has one bit per codeword bit: stream bit j
+  is codeword bit j.
+* **Pattern meaning:** the pattern is the index of the level the cell falls
+  into, in plain binary (not Gray code). It indexes the LUT of the frame's
+  mode:
+
+  | 3-bit pattern | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+  |---|---|---|---|---|---|---|---|---|
+  | level | strongest '0' | | | weakest '0' | weakest '1' | | | strongest '1' |
+  | default LLR (`LUT_SOFT`) | +15 | +10 | +6 | +2 | −2 | −6 | −10 | −15 |
+
+  The MSB (bit 2) is the hard-read bit, the value a 1-bit read gives for the
+  same cell. A hard read's bit is 0 for '0' (`LUT_HARD`: +15) and 1 for '1'
+  (−15). A device that labels its soft levels differently only needs the 8
+  LUT entries permuted to match.
+
+**Page buffers** (`docs/architecture.md` §5.3): by default each FIFO holds
+one page, in block RAM. The source can send page n+1 while page n decodes,
+and the sink can take page n while page n+1 decodes. The core spends one pass
+per page outside decoding: it reads page n's hard decisions out of the APP
+RAM while it writes page n+1's LLRs in, column by column, each info column
+after it has been read. Both FIFOs are optional:
+* **Depth 0:** no FIFO, and none of its block RAM (5 RAMB36 each). The core
+  stalls `s_axis` while decoding and `m_axis` back-pressure stalls the pass.
+  Use this behind a DMA engine that keeps pages in external memory and
+  streams them at the core's pace.
+* **Small depths (≤ 64):** distributed-RAM FIFOs that only smooth the
+  streams.
+
 **Inside:**
-1. **Page load:** the read patterns go through a gearbox and the LLR LUT, 64
-   LLRs per clock, are assembled per block column, and are written to the APP
-   RAM. The shortened bits are loaded as +APP_MAX.
+1. **Loader:** the read patterns go through a gearbox into one of two
+   block-column assemblers, 64 patterns per clock, while the other is written
+   to the APP RAM through the LLR LUT, one word (64 LLRs) per clock. The
+   shortened bits are loaded as +APP_MAX. It runs whenever the core is not
+   decoding, so a page loads in 2 296 clocks when its beats arrive at one per
+   clock.
 2. **Overlapped pipeline** (`docs/architecture.md` §4.4): two engines run
    at once, each streaming one edge per clock through the 64 lanes
    (`qcldpc_dec_lane`), linked by two group slots (Q values and new C2V
@@ -231,8 +282,11 @@ Bit-exact with `FixedDecoder`. The core implements:
 
    Iteration 0 treats the record and sign RAMs as zero instead of clearing
    them.
-4. **Frame FSM:** load → layers, with early-termination bookkeeping and check
-   passes → chain fix → output.
+4. **Output pass:** reads the G words of each info column into one of two
+   column buffers while the other is sent, one beat per clock, then the
+   status beat. The next frame's loader runs alongside.
+5. **Frame FSM:** load → layers, with early-termination bookkeeping and check
+   passes → chain fix → output pass (with the next load) → next frame.
 
 **Status:** bit-exact with the model. Measured (Verilator, regression
 vectors):
@@ -240,22 +294,25 @@ vectors):
   the ideal 8 732. The difference is a 3-clock write bubble at each layer
   boundary while early termination runs, plus the check passes. The previous
   one-group-at-a-time version took about 20 600.
-* **Load:** 4 593 clocks for a hard read, 9 179 for a soft read.
-* **Output:** about 4 650 clocks without back-pressure. The testbench applies
-  random back-pressure, so its reports are higher.
+* **Between decodes,** with the page FIFOs: 2 303 clocks for hard reads
+  (2 296 is one APP word per clock), the output of one page and the load of
+  the next in one pass. A soft page is limited by its 6 882 input beats:
+  6 889 clocks. Before the page buffers, load and output took 4 593 + 4 652
+  clocks for a hard read.
+* **First page:** 2 304 clocks from its first beat to decode start.
+* **Per page at 200 MHz:** about 7.0 iterations fit the 400 Mbit/s budget,
+  enough up to RBER ≈ 0.69% (`docs/architecture.md` §5.2).
 
-Next:
-1. Page load and output overlapped with decoding, using an input page buffer.
-2. Synthesis on the target part.
+Next: synthesis on the target part.
 
 ### Register map
 
 | Offset | Name | Access | Content |
 |---|---|---|---|
 | 0x000 | ID | RO | `0x51444543` ("QDEC") |
-| 0x004 | VERSION | RO | `0x00010000` |
+| 0x004 | VERSION | RO | `0x00020000` |
 | 0x008 | CTRL | RW | [0] ENABLE: accept frames (reset 1). [1] SOFT_RESET. [2] DBG_CLEAR. [4] READ_MODE: 0 hard 1-bit, 1 soft 3-bit (reset 0). [5] ET_EN (reset 1). [6] CHAIN_FIX_EN (reset 1). |
-| 0x00C | STATUS | RO / W1C | [0] BUSY, [2:1] PHASE (0 idle, 1 load, 2 decode, 3 output). Sticky, W1C: [8] ERR_TLAST_EARLY, [9] ERR_TLAST_MISSING, [10] DECODE_FAIL (a frame did not converge), [11] FRAME_DONE. |
+| 0x00C | STATUS | RO / W1C | [0] BUSY (a frame is loading, decoding or being output), [2:1] PHASE (0 idle, 1 load only, 2 decode, 3 output with the next load). Sticky, W1C: [8] ERR_TLAST_EARLY, [9] ERR_TLAST_MISSING, [10] DECODE_FAIL (a frame did not converge), [11] FRAME_DONE. |
 | 0x010 | FRAMES | RO | frames decoded |
 | 0x014 | CFG0 | RO | [15:0] Z, [31:16] DATA_W |
 | 0x018 | CFG1 | RO | [15:0] KB, [31:16] MB |
@@ -272,7 +329,12 @@ Next:
 | 0x054 | FRAMES_FAILED | RO | frames not converged |
 | 0x058 | FRAMES_RESCUED | RO | frames rescued by the chain fix |
 
-The configuration is sampled when a frame's first beat is accepted.
+`READ_MODE` is sampled when a frame's first beat is accepted on `s_axis`
+and travels with the frame. The other settings are used when the frame
+reaches the core: `ITER_LIMIT` when its first beat leaves the input FIFO,
+`LUT_*` while it loads, `ET_*` and `CHAIN_FIX_EN` while it decodes. With
+frames queued in the FIFO, change them only between bursts (STATUS.BUSY = 0
+and the source idle).
 
 ### Debug counters (`DEBUG = 1`)
 
@@ -288,25 +350,30 @@ The configuration is sampled when a frame's first beat is accepted.
 | 0x11C | DBG_OUT_FIFO_LEVEL | output FIFO occupancy now |
 | 0x120 | DBG_OUT_FIFO_MAX | output FIFO high-water mark |
 | 0x124 | DBG_OUT_FIFO_FULL | cycles the output FIFO was full |
-| 0x128 | DBG_LOAD_CYCLES | cycles in page load |
+| 0x128 | DBG_LOAD_CYCLES | cycles loading with no output pass running (the first page, or a late source) |
 | 0x12C | DBG_DECODE_CYCLES | cycles decoding, chain fix included |
-| 0x130 | DBG_OUTPUT_CYCLES | cycles in output |
-| 0x134 | DBG_LAST_FRAME_CYCLES | first input beat to status beat, last frame |
+| 0x130 | DBG_OUTPUT_CYCLES | cycles in the output pass (the next page's load overlaps it) |
+| 0x134 | DBG_LAST_FRAME_CYCLES | last frame: decode start to status beat |
 | 0x138 | DBG_LAYERS | layers processed |
 | 0x13C | DBG_CHECK_PASSES | early-termination read-only check passes |
 | 0x140 | DBG_FRAMES_CONVERGED | frames converged |
 | 0x144–0x150 | DBG_ITER_HIST0–3 | frames by iterations used: ≤ 2, 3–5, 6–10, > 10 |
+| 0x154 | DBG_FRAME_PERIOD | clocks between the last two status beats (the page period when streaming) |
+| 0x158 | DBG_FRAMES_STARTED | frames whose first beat reached the core |
 
 ### Verification
 
 ```
 ./build/qcldpc vectors --points 0,0.003 --out vdec        # any vector set
-tb/run_dec.sh vdec [core|top] [-- +first=N +count=N +out_stall=PCT]
-tb/run_dec_regress.sh build/qcldpc work_dir                # lint + 4 sets x {core, top}
+tb/run_dec.sh vdec [core|top|top0|topsmall] [-- +first=N +count=N +repeat=N
+                   +in_gap=PCT +out_stall=PCT +serial=1]
+tb/run_dec_regress.sh build/qcldpc work_dir                # lint + 4 sets x 4 configurations
 ```
 
-`dec_tb` streams each frame's `read.mem` in and checks these, in order and
-event by event, against the model's dumps:
+`dec_tb` streams the frames' `read.mem` in back to back, as a source would,
+while earlier frames decode and drain (`+serial=1` sends a frame only after
+the previous one is out). For each frame it checks these, in order and event
+by event, against the model's dumps:
 * every APP write;
 * every C2V record commit;
 * every layer's early-termination flag;
@@ -314,14 +381,21 @@ event by event, against the model's dumps:
 * every chain-fix flip;
 * the decoded bytes and the status beat.
 
-In `top` mode it also configures the core over APB (read mode, LUT, limits,
-ET, chain fix) and checks the result registers, STATUS, IRQ and the debug
-counters against exact expected sums.
+In the top modes it also configures the core over APB (read mode, LUT,
+limits, ET, chain fix) and checks the result registers, STATUS, IRQ and the
+debug counters against exact expected sums. `top` uses the default page
+FIFOs, `top0` none (as behind a DMA engine), `topsmall` 64-beat FIFOs.
 
-The regression covers four sets:
+The regression lints four configurations (default, `DEBUG = 0`, no FIFOs,
+64-beat FIFOs). It then runs each set four ways: through the core with random
+source gaps and sink stalls; through `top` and `top0`, every frame twice and
+back to back; and through `topsmall` one frame at a time. The sets:
 * hard reads that converge;
 * a hard read that fails, where the chain fix gives up;
 * 3-bit soft reads at the comfortable point and at the waterfall edge;
 * planted parity chains, which the chain fix rescues with matching flips.
 
-All pass, against both the core and the top.
+All 16 runs pass.
+
+Not covered: a stream mixing hard and soft frames (each vector set has one
+read mode), and early termination switched off.

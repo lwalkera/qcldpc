@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Decoder RTL regression: Verilator -Wall lint (DEBUG on/off), then four
-# vector sets from the model, each run against the bare core and against the
-# APB/AXI top:
+# Decoder RTL regression: Verilator -Wall lint (DEBUG on/off, FIFO depths
+# page / 0 / 64), then four vector sets from the model, each streamed back to
+# back (every frame twice) through:
+#   core      the bare core, random source gaps and sink stalls
+#   top       the APB/AXI top with page buffers (default FIFO depths)
+#   top0      the top without FIFOs (as behind a DMA engine), slow sink
+#   topsmall  the top with 64-beat FIFOs, one frame at a time (serial)
+# Sets:
 #   hard      noiseless + RBER 0.003 (converge)
 #   hardfail  RBER 0.006 (converges) + 0.0085 (fails; chain fix gives up)
 #   soft      3-bit soft read at 4.4 dB and 3.85 dB (50-iteration limit)
@@ -18,7 +23,7 @@ code="$here/../codes/nand18352_r090_z256.qc"
 files=("$rtl/lint.vlt" "$here/../codes/rtl_z256/qc_code_pkg.sv" "$rtl/common/qcldpc_dbg_cnt.sv"
        "$rtl/common/qcldpc_sync_fifo.sv" "$rtl/dec/qcldpc_dec_lane.sv" "$rtl/dec/qcldpc_dec_core.sv"
        "$rtl/dec/qcldpc_dec_top.sv")
-for g in "" "-GDEBUG=1'b0"; do
+for g in "" "-GDEBUG=1'b0" "-GIN_FIFO_DEPTH=0 -GOUT_FIFO_DEPTH=0" "-GIN_FIFO_DEPTH=64 -GOUT_FIFO_DEPTH=64"; do
   # shellcheck disable=SC2086
   verilator --lint-only -Wall $g --top-module qcldpc_dec_top "${files[@]}"
   echo "lint ok [${g:-default}]"
@@ -35,9 +40,15 @@ gen chain    --points 0,0.003 --plant-chain 6
 
 fail=0
 for set in hard hardfail soft chain; do
-  for dut in core top; do
-    if out=$("$here/run_dec.sh" "$work/$set" "$dut" 2>&1) && grep -q '^PASS' <<<"$out"; then
-      echo "PASS [$set $dut] $(grep -c '^vec.*PASS' <<<"$out") frames"
+  for dut in core top top0 topsmall; do
+    case "$dut" in
+      core)     args=(+repeat=2 +in_gap=10 +out_stall=20);;
+      top)      args=(+repeat=2 +out_stall=20);;
+      top0)     args=(+repeat=2 +out_stall=60);;
+      topsmall) args=(+serial=1 +out_stall=20);;
+    esac
+    if out=$("$here/run_dec.sh" "$work/$set" "$dut" -- "${args[@]}" 2>&1) && grep -q '^PASS' <<<"$out"; then
+      echo "PASS [$set $dut] $(grep -c '^vec.*PASS' <<<"$out") frames; $(grep '^summary' <<<"$out" | cut -d: -f2-)"
     else
       echo "FAIL [$set $dut]"; echo "$out" | tail -20; fail=1
     fi

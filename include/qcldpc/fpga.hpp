@@ -12,8 +12,8 @@
 //   C2V records  mb*G x Nh*rec          read and written once per group, so it is
 //                                       time-multiplexed over up to min_deg-2 beats
 //                                       through a narrower port when that is cheaper
-//   input buffer n_tx*read_bits bits    next page while one decodes (any shape)
-//   output buffer info_bits bits        decoded page while the next decodes
+//   input FIFO   n_tx*read_bits/64 x 66 next page while one decodes (RTL page buffer)
+//   output FIFO  info_bits/64+1 x 65    decoded page + status while the next decodes
 //   schedule ROM circulants x W_SCHED
 #pragma once
 

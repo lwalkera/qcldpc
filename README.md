@@ -79,6 +79,11 @@ shortened (fixed to 0, not stored, and loaded as +max LLR in the decoder).
   fixed as a real controller's would be: ±15 for a hard read, and the tuned
   15,10,6,2 for a 3-bit read (see *Soft read*). `--llr-lut` sets another,
   and `--matched-lut` recomputes the channel-matched LUT at each point.
+  Patterns are plain-binary level indices, not Gray code. On the decoder's
+  input stream they are packed LSB first in transmitted bit order: pattern
+  bit k of codeword bit j is stream bit `read_bits·j + k`, the same layout as
+  `read.mem` in the test vectors. `rtl/README.md` (*Read-pattern layout*) has
+  the details and a worked example.
 
 Most of the logic saving comes from the partial-parallel memory organisation
 of Zhang et al. (arXiv 2110.07906, §III-A), applied to a plain QC-LDPC layered
@@ -159,7 +164,7 @@ and 1/120 at 0.0085. There, offset-1 min-sum gave 1/200 at 0.008 and 20/83 at
 5/9/7 because at the waterfall edge (hard read, RBER 0.0075, max 30
 iterations) it had about 7× lower FER than 4/8/6 and needed about 15% fewer
 iterations: FER 1.3e-3 and 9.4 iterations, against 9.0e-3 and 11.1 (see
-*Error floor*). **4/8/6 is a valid way to save block RAM:** 81 instead of 85.5
+*Error floor*). **4/8/6 is a valid way to save block RAM:** 83 instead of 87.5
 RAMB36 at Nh = 64 with a hard read, and narrower lanes and rotators, about 12%
 less lane logic. It costs more on soft reads: at 1.67% raw BER the 3-bit soft read had
 no errors in 300 000 frames at 5/9/7, but FER 1.8e-2 at 4/8/6. Use 4/8/6
@@ -282,23 +287,28 @@ parentheses):
 | C2V signs 8732 × 64 | 9 × 2 of 1024×36 | 18 |
 | Q FIFO + read hard decision 78 × 640 (78 × 576) | 9 (8) of 512×72 | 9 (8) |
 | C2V records (time-multiplexed) | 8 of 4096×9, 34 beats (7 of 1024×36, 31 beats) | 8 (7) |
-| input buffer (next page) | | 4 / 12 |
-| output buffer (decoded page) | | 4 |
+| input FIFO, one page of read patterns: 2294 × 66 (6882 × 66 for a soft page) | 5 (14) of 512×72 | 5 / 14 |
+| output FIFO, one decoded page + status: 2067 × 65 | 5 of 512×72 | 5 |
 | schedule ROM 2183 × 19 | | 2.5 |
-| **total, 5/9/7 (4/8/6)** | | **85.5 / 93.5 (81 / 89)** |
+| **total, 5/9/7 (4/8/6)** | | **87.5 / 96.5 (83 / 92)** |
 
-At 5/9/7, Nh = 32 needs 76.5 / 84.5 and Nh = 128 needs 102.5 / 110.5. At
-4/8/6 the figures are 75 / 83 and 95 / 103. Logic estimate for Nh = 64,
+The page FIFOs are the RTL's input and output buffers (`rtl/README.md`). The
+second figure in each pair sizes the input FIFO for a whole 3-bit soft page;
+the RTL default holds one hard-read page, which serves both modes (a soft page
+just overlaps less of its load with decoding). Both FIFOs are just over 2 048
+deep, so each tiles as 5 RAMB36 here; Vivado may pack them into 4.5.
+At 5/9/7, Nh = 32 needs 78.5 / 87.5 and Nh = 128 needs 104.5 / 113.5. At
+4/8/6 the figures are 77 / 86 and 97 / 106. Logic estimate for Nh = 64,
 not synthesised: about 100 LUTs and 80 FFs per lane, about 3 k LUTs for the
 two rotators (4:1 mux per LUT, 3 levels) and 1–2 k for control. That's
 roughly 11 k LUTs and 9 k FFs, and needs no DSPs.
 
 | part | RAMB36 | LUTs | decoder (Nh = 64) uses |
 |---|---|---|---|
-| XC7A75T | 105 | 47 k | 81% / 89% of block RAM (77% / 85% at 4/8/6): tight next to a NAND and USB controller and the encoder |
-| **XC7A100T** | 135 | 63 k | 63% / 69% (60% / 66%) |
-| **XC7K70T** | 135 | 41 k | 63% / 69% (60% / 66%) |
-| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 29% |
+| XC7A75T | 105 | 47 k | 83% / 92% of block RAM (79% / 88% at 4/8/6): tight next to a NAND and USB controller and the encoder |
+| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) |
+| **XC7K70T** | 135 | 41 k | 65% / 71% (61% / 68%) |
+| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% |
 
 **Clock and lanes.** Block RAM isn't the limit. The datapath is short:
 subtract, saturate, 5-bit min compare, 4:1-mux rotator stages. 200 MHz is a
@@ -313,9 +323,16 @@ Nh = 64), and the RBER where the measured cost reaches it:
 | 180 MHz | 6.8 | ≈ 0.0066 | 13.5 |
 | 200 MHz | 7.5 | ≈ 0.0069 | 15.0 |
 
+These budgets assume the ideal 8 732 clocks per iteration and no time outside
+decoding. The RTL measures about 9 050 per iteration and spends 2 303 clocks
+per page on the combined output/load pass, so its budget at 200 MHz is about
+7.0 iterations. With the 5/9/7 costs (*Error floor*) that is 400 Mbit/s up to
+RBER ≈ 0.69%, against ≈ 0.71% for the ideal pipeline (≈ 0.66% at 180 MHz,
+≈ 0.60% at 150 MHz).
+
 Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or XC7K70T and up.**
 On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
-costs 14 more RAMB36 and about 6 k LUTs, and restores the margin.
+costs 17 more RAMB36 and about 6 k LUTs, and restores the margin.
 
 ## Error floor
 
@@ -417,8 +434,8 @@ others in the campaign):
 
 | widths ch/APP/C2V | FER | avg iterations | RAMB36 (Nh = 64, hard read) |
 |---|---|---|---|
-| 4/8/6 (default) | 9.0e-3 | 11.1 | 81 |
-| 5/9/7 | 1.3e-3 | 9.4 | 85.5 |
+| 4/8/6 (default then) | 9.0e-3 | 11.1 | 83 |
+| 5/9/7 | 1.3e-3 | 9.4 | 87.5 |
 | float, α = 0.8 | 4.0e-3 | 10.8 | — |
 
 At RBER 0.007 and 0.0065, 5/9/7 had 0 failures in 200 k frames each, and float
@@ -610,6 +627,7 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
 1. Error floor: fold in the Windows campaign (deep FER, 5/9/7-bit and float
    comparison, soft read, larger `chains` / `tsearch` runs). Classify its
    failure logs with `qcldpc replay`.
-2. RTL: the encoder and a first, non-overlapped decoder are done and
-   bit-exact (`rtl/README.md`). Next are the overlapped decoder pipeline, an
-   input page buffer so load and output overlap decoding, and synthesis.
+2. RTL: the encoder and the decoder are done and bit-exact (`rtl/README.md`):
+   overlapped read/write pipeline, page buffers with the next page's load
+   overlapping the previous page's output. Next is synthesis on the target
+   part.

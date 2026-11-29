@@ -222,14 +222,14 @@ def fig_tsearch(t, mode):
 
 def fig_bram(t, mode):
     fig, ax = frame(t, "Decoder block RAM by memory (Nh = 64, hard read)", "RAMB36 (7-series)", "", w=7.2, h=4.0)
-    mem = ["APP", "C2V signs", "Q FIFO", "C2V records", "input buffer", "output buffer", "schedule ROM"]
-    w597 = [40, 18, 9, 8, 4, 4, 2.5]
-    w486 = [37.5, 18, 8, 7, 4, 4, 2.5]
+    mem = ["APP", "C2V signs", "Q FIFO", "C2V records", "input FIFO (page)", "output FIFO (page)", "schedule ROM"]
+    w597 = [40, 18, 9, 8, 5, 5, 2.5]
+    w486 = [37.5, 18, 8, 7, 5, 5, 2.5]
     ypos = list(range(len(mem)))[::-1]
     hgt = 0.34
-    ax.barh([y + hgt / 2 + 0.02 for y in ypos], w597, height=hgt, color=t["s"][0], label="5/9/7 widths (default): 85.5",
+    ax.barh([y + hgt / 2 + 0.02 for y in ypos], w597, height=hgt, color=t["s"][0], label="5/9/7 widths (default): 87.5",
             zorder=3)
-    ax.barh([y - hgt / 2 - 0.02 for y in ypos], w486, height=hgt, color=t["s"][1], label="4/8/6 widths: 81",
+    ax.barh([y - hgt / 2 - 0.02 for y in ypos], w486, height=hgt, color=t["s"][1], label="4/8/6 widths: 83",
             zorder=3)
     for y, v in zip(ypos, w597):
         ax.text(v + 0.5, y + hgt / 2 + 0.02, f"{v:g}", va="center", color=t["ink2"], fontsize=9)
