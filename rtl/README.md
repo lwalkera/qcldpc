@@ -289,7 +289,9 @@ after it has been read. Both FIFOs are optional:
      word stops the run with `$fatal`.
 3. **Memories:**
    * APP RAM: 2 296 × 576 b;
-   * C2V records: 228 × 64 × 19 b;
+   * C2V records: 228 × 64 × 19 b, through a 36-bit port (7 752 × 36, 34
+     beats per group): prefetched while the previous group is read,
+     committed during the group's write-back;
    * C2V signs: 8 732 × 64 b;
    * Q buffer: 2 slots × 39 × 64 × 10 b.
 
@@ -316,8 +318,7 @@ vectors):
 * **Per page at 200 MHz:** about 7.0 iterations fit the 400 Mbit/s budget,
   enough up to RBER ≈ 0.69% (`docs/architecture.md` §5.2).
 
-Next: the C2V records in block RAM (time-multiplexed narrow port, about
-−6.5 k LUTs, +8 RAMB36), trimming the control logic, and Vivado for timing.
+Next: trimming the control logic, and Vivado for timing.
 
 ### Register map
 
@@ -429,17 +430,18 @@ no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
 | Module | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
 |---|---|---|---|---|
 | `qcldpc_dec_lane` (× 64) | 140 | – | 22 | – |
-| `qcldpc_dec_core` without the lanes | 26 849 | 6 512 | 9 489 | 70.5 |
-| `qcldpc_dec_top` with FIFOs and counters | ≈ 1 150 | 44 | ≈ 1 100 | 10 |
-| **decoder** | **≈ 37 000** | **≈ 6 550** | **≈ 12 000** | **80.5** |
+| `qcldpc_dec_core` without the lanes | 26 131 | 16 | 9 536 | 78.5 |
+| `qcldpc_dec_top` with FIFOs and counters | ≈ 1 110 | – | ≈ 1 030 | 10 |
+| **decoder** | **≈ 36 200** | **16** | **≈ 12 000** | **88.5** |
 | encoder (`qcldpc_enc_top`) | 5 866 | 388 | 2 792 | 0 |
 
-* **Block RAM:** APP 40, C2V signs 18, Q buffer 9, schedule ROM and chain-fix
-  flip list 3.5, page FIFOs 10. The C2V records (228 × 1 216 b) went to
-  LUT-RAM; `qcldpc info` assumes the planned 8 RAMB36 for them.
+* **Block RAM:** APP 40, C2V signs 18, Q buffer 9, C2V records 8, schedule
+  ROM and chain-fix flip list 3.5, page FIFOs 10.
 * **Largest logic in the core:** the two lane rotators (about 6.9 k LUTs) and
-  the two group slots' C2V records (4 × 1 216 flip-flops, about 3.6 k LUTs of
-  selects).
+  the C2V records in flight (4 × 1 216 flip-flops: prefetch, current, two
+  write slots).
+* **Before the narrow record port** the full-width record RAM went to 6.5 k
+  LUTs of LUT-RAM (80.5 RAMB36 then).
 * **Coding style matters here.** Wide arrays are written with constant
   indices (a loop over the possible index values with an enable) and the
   rotators are written as fixed-distance stages. Written with variable

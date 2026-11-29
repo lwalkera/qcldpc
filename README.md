@@ -301,9 +301,8 @@ At 5/9/7, Nh = 32 needs 78.5 / 87.5 and Nh = 128 needs 104.5 / 113.5. At
 4/8/6 the figures are 77 / 86 and 97 / 106.
 
 **Logic (Yosys synthesis of the RTL, `syn/run_yosys.sh`):** the decoder
-(Nh = 64, 5/9/7) maps to about 37 k logic LUTs, 6.5 k LUTs of LUT-RAM (the
-C2V records, which Yosys put in LUT-RAM instead of block RAM) and 12 k
-flip-flops, with no DSPs; the 64 lanes are 9 k of those LUTs. The encoder is
+(Nh = 64, 5/9/7) maps to about 36 k LUTs, 12 k flip-flops and 88.5 RAMB36,
+with no DSPs; the 64 lanes are 9 k of those LUTs. The encoder is
 5.9 k LUTs and 2.8 k flip-flops. Yosys/ABC counts usually exceed Vivado's,
 so these are upper estimates; `rtl/README.md` has the breakdown. The earlier
 hand estimate (about 11 k LUTs) left out the record slots, the loader and
@@ -311,10 +310,10 @@ output pass, and the chain-fix and early-termination control.
 
 | part | RAMB36 | LUTs | decoder (Nh = 64) uses: block RAM, hard / soft-page input FIFO (4/8/6) | LUTs |
 |---|---|---|---|---|
-| XC7A75T | 105 | 47 k | 83% / 92% (79% / 88%) | ≈ 92%: does not leave room for the rest |
-| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) | ≈ 69% |
-| XC7K70T | 135 | 41 k | 65% / 71% (61% / 68%) | ≈ 106%: does not fit |
-| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% | ≤ 43% |
+| XC7A75T | 105 | 47 k | 83% / 92% (79% / 88%) | ≈ 77%: tight with the NAND and USB logic and the encoder |
+| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) | ≈ 57% |
+| XC7K70T | 135 | 41 k | 65% / 71% (61% / 68%) | ≈ 88%: little room for the rest |
+| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% | ≤ 36% |
 
 **Clock and lanes.** Block RAM isn't the limit. The datapath is short:
 subtract, saturate, 5-bit min compare, 4:1-mux rotator stages. 200 MHz is a
@@ -336,8 +335,8 @@ per page on the combined output/load pass, so its budget at 200 MHz is about
 RBER ≈ 0.69%, against ≈ 0.71% for the ideal pipeline (≈ 0.66% at 180 MHz,
 ≈ 0.60% at 150 MHz).
 
-Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or larger.** The
-XC7K70T has the block RAM but not the LUTs (above).
+Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or larger.** An
+XC7K70T holds the decoder (88% of its LUTs) but leaves little for the rest.
 On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
 costs 17 more RAMB36 and about 6 k LUTs, and restores the margin.
 
@@ -637,6 +636,7 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
    failure logs with `qcldpc replay`.
 2. RTL: the encoder and the decoder are done and bit-exact (`rtl/README.md`):
    overlapped read/write pipeline, page buffers with the next page's load
-   overlapping the previous page's output. Yosys synthesis gives the
-   resource counts (`syn/run_yosys.sh`). Next: move the C2V records to block
-   RAM (about −6.5 k LUTs), trim the control logic, and Vivado for timing.
+   overlapping the previous page's output, C2V records in block RAM through
+   a narrow port. Yosys synthesis gives the resource counts
+   (`syn/run_yosys.sh`). Next: trim the control logic, and Vivado for
+   timing.

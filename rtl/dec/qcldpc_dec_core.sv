@@ -148,7 +148,16 @@ module qcldpc_dec_core
 
   // ================================================================ RAMs
   logic [NH*APP_W-1:0]     app_mem [NB * G];        // all banks share an address
-  logic [NH*REC_W-1:0]     rec_mem [MB * G];        // compressed C2V record per group
+  // Compressed C2V records through a narrow port: REC_BEATS beats of REC_BW
+  // bits per group (block RAM). A group's record is prefetched beat by beat
+  // while the previous group is read, and committed beat by beat while its
+  // own write-back runs; every group lasts at least REC_BEATS + 4 clocks.
+  localparam int REC_BW    = 36;
+  localparam int REC_BEATS = (NH * REC_W + REC_BW - 1) / REC_BW;
+  localparam int REC_PW    = REC_BEATS * REC_BW;    // padded record width
+  localparam int WRB       = $clog2(REC_BEATS + 1);
+  localparam int WROW      = $clog2(MB * G);
+  logic [REC_BW-1:0]       rec_mem [MB * G * REC_BEATS];
   logic [NH-1:0]           sgn_mem [NUM_CIRC * G];  // C2V sign per edge
   logic [NH*(APP_W+1)-1:0] q_mem   [2 * MAX_DEG];   // {hd, Q} per lane, two group slots
 
@@ -342,8 +351,21 @@ module qcldpc_dec_core
   logic [WG-1:0]      slot_g     [2];
   logic [WN-1:0]      slot_n     [2];
   logic               slot_first [2], slot_last [2];
-  logic [1:0][NH*REC_W-1:0] rec_old;   // phase 1: old record per slot
   logic [1:0][NH*REC_W-1:0] rec_wr;    // phase 2: new record per slot
+
+  // ================================================================ record prefetch / commit
+  typedef enum logic [1:0] {PF_EMPTY, PF_FILL, PF_READY, PF_TAKEN} pf_state_t;
+  pf_state_t          pf_state;
+  logic [REC_PW-1:0]  rec_pf;          // next read group's old record, shifted in beat by beat
+  logic [NH*REC_W-1:0] rec_cur;        // old record of the group in phase 1 (lanes)
+  logic [WRB-1:0]     pf_iss, pf_cap;  // beats issued / captured
+  logic [WROW-1:0]    pf_row;
+  logic               pf_rv;           // read data arrives this cycle
+  logic [REC_BW-1:0]  rec_q;           // block RAM output register
+  logic               wc_busy;         // commit in progress
+  logic [WRB-1:0]     wc_beat;
+  logic [WROW-1:0]    wc_row, wst_row;
+  logic               wc_slot;
 
   // ================================================================ write engine
   logic               w_head;           // next slot to write
@@ -390,8 +412,7 @@ module qcldpc_dec_core
   wire  first_e2 = e2 == '0;
   assign lane_l = rot_banks_r(app_rdata, rot2);
 
-  wire [NH*REC_W-1:0] rec_rd_sel = rec_old[slot2];   // one slot select per word, then per-lane slices
-  wire [NH*REC_W-1:0] rec_wr_sel = rec_wr[wslot2];
+  wire [NH*REC_W-1:0] rec_wr_sel = rec_wr[wslot2];   // one slot select per word, then per-lane slices
   for (genvar t = 0; t < NH; t++) begin : g_lane
     wire [APP_W:0] qe = q2[t*(APP_W+1) +: (APP_W+1)];
     logic unused_par;
@@ -399,7 +420,7 @@ module qcldpc_dec_core
       .clk,
       .rd_start(first_e2), .rd_en(in_rd2), .rd_e(IDX_W'(e2)),
       .rd_l($signed(lane_l[t*APP_W +: APP_W])),
-      .rd_rec(fi2 ? '0 : rec_rd_sel[t*REC_W +: REC_W]),
+      .rd_rec(fi2 ? '0 : rec_cur[t*REC_W +: REC_W]),
       .rd_sgn(fi2 ? 1'b0 : sgn2[t]),
       .rd_q(lane_q[t*APP_W +: APP_W]), .rd_hd(lane_hd[t]), .rd_snew(lane_snew[t]),
       .new_rec(rec_new[t*REC_W +: REC_W]), .row_par(unused_par),
@@ -421,7 +442,8 @@ module qcldpc_dec_core
   logic [WG:0]        rs_k;
   logic               rs_slot, rs_on;
   wire rs_barrier_ok = (rs_k != '0) || (et_n + WN'(1) >= rs_n);
-  wire rs_req = rs_on && !dec_stop && (rs_n < limit_layers) && rs_barrier_ok && !slot_busy[rs_slot];
+  wire rs_req = rs_on && !dec_stop && (rs_n < limit_layers) && rs_barrier_ok && !slot_busy[rs_slot] &&
+                (pf_state == PF_READY);   // its old record is prefetched
 
   // ================================================================ early-termination controller
   typedef enum logic [3:0] {E_IDLE, E_CHK_SEL, E_CHK_GO, E_CHK_WAIT, E_CHK_DONE, E_ARM, E_FINISH} et_state_t;
@@ -643,8 +665,6 @@ module qcldpc_dec_core
         p_fi     <= re_req_fi;
         p_mode   <= re_req_mode;
         if (re_req_mode == M_RD) begin
-          for (int k = 0; k < 2; k++)
-            if (re_req_slot == 1'(k)) rec_old[k] <= rec_mem[int'(re_req_l) * G + int'(re_req_g)];
           slot_busy[re_req_slot]  <= 1'b1;
           slot_l[re_req_slot]     <= re_req_l;
           slot_g[re_req_slot]     <= re_req_g;
@@ -723,7 +743,7 @@ module qcldpc_dec_core
         w_lastgrp <= slot_last[w_head];
         slot_ready[w_head] <= 1'b0;
         w_head    <= !w_head;
-        rec_mem[int'(slot_l[w_head]) * G + int'(slot_g[w_head])] <= rec_wr[w_head];   // commit
+        wst_row   <= WROW'(int'(slot_l[w_head]) * G + int'(slot_g[w_head]));   // committed during write-back
         if (slot_first[w_head]) begin
           wok      <= 1'b1;
           clr_mask <= '0;
@@ -1145,6 +1165,83 @@ module qcldpc_dec_core
       endcase
     end
   end
+
+  // ================================================================ record prefetch and commit
+  // Prefetch: from EMPTY, read the next RS group's record (REC_BEATS beats,
+  // shifted into rec_pf); READY gates that group's acceptance; on its first
+  // edge entering phase 1 the record moves to rec_cur and the next prefetch
+  // starts. Commit: from the first write-back edge of a group, its new record
+  // (rec_wr_sel, the slot the write engine is on) is written beat by beat.
+  wire [WG-1:0]       pf_tg     = gstart_rom[rs_l] + WG'(rs_k);
+  wire                pf_start  = (pf_state == PF_EMPTY) && rs_on && !dec_stop;
+  wire                pf_iss_en = pf_start || (pf_state == PF_FILL && pf_iss != WRB'(REC_BEATS));
+  wire [WROW-1:0]     pf_row_now = pf_start ? WROW'(int'(rs_l) * G + int'(pf_tg)) : pf_row;
+  localparam int WRA = $clog2(MB * G * REC_BEATS);
+  wire [WRA-1:0]      rec_raddr = WRA'(int'(pf_row_now) * REC_BEATS + (pf_start ? 0 : int'(pf_iss)));
+  wire [WRA-1:0]      rec_waddr = WRA'(int'(wc_row) * REC_BEATS + int'(wc_beat));
+  wire [REC_PW-1:0]   rec_wr_pad = REC_PW'(rec_wr_sel);
+  logic [REC_BW-1:0]  wbeats [REC_BEATS];
+  always_comb begin
+    for (int i = 0; i < REC_BEATS; i++) wbeats[i] = rec_wr_pad[i*REC_BW +: REC_BW];
+  end
+
+  always_ff @(posedge clk) begin   // the record RAM: one read port, one write port
+    if (pf_iss_en) rec_q <= rec_mem[rec_raddr];
+    if (wc_busy)   rec_mem[rec_waddr] <= wbeats[wc_beat];
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n || state == S_INIT) begin
+      pf_state <= PF_EMPTY;
+      pf_rv    <= 1'b0;
+      wc_busy  <= 1'b0;
+    end else begin
+      pf_rv <= pf_iss_en;
+      if (pf_rv) begin
+        rec_pf <= {rec_q, rec_pf[REC_PW-1:REC_BW]};
+        pf_cap <= pf_cap + 1'b1;
+      end
+      case (pf_state)
+        PF_EMPTY: if (pf_start) begin
+          pf_row   <= pf_row_now;
+          pf_iss   <= WRB'(1);
+          pf_cap   <= '0;
+          pf_state <= PF_FILL;
+        end
+        PF_FILL: begin
+          if (pf_iss != WRB'(REC_BEATS)) pf_iss <= pf_iss + 1'b1;
+          if (pf_rv && pf_cap == WRB'(REC_BEATS - 1)) pf_state <= PF_READY;
+        end
+        PF_READY: if (rs_acc) pf_state <= PF_TAKEN;
+        PF_TAKEN: if (v1 && e1 == '0 && mode1 == M_RD) begin
+          rec_cur  <= rec_pf[NH*REC_W-1:0];
+          pf_state <= PF_EMPTY;
+        end
+        default: pf_state <= PF_EMPTY;
+      endcase
+      // commit
+      if (wv2 && we2 == '0) begin
+        wc_busy <= 1'b1;
+        wc_beat <= '0;
+        wc_row  <= wst_row;
+        wc_slot <= wslot2;
+      end else if (wc_busy) begin
+        wc_beat <= wc_beat + 1'b1;
+        if (wc_beat == WRB'(REC_BEATS - 1)) wc_busy <= 1'b0;
+      end
+    end
+  end
+
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) begin
+    if (rst_n && state != S_INIT) begin
+      if (wv2 && we2 == '0 && wc_busy)
+        $fatal(1, "qcldpc_dec_core: record commit still running when the next group starts");
+      if (wc_busy && wslot2 != wc_slot)
+        $fatal(1, "qcldpc_dec_core: record commit outlived its write group");
+    end
+  end
+`endif
 
   // ================================================================ sequential: loader
   always_ff @(posedge clk) begin
