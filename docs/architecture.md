@@ -44,7 +44,9 @@ flowchart LR
 * **Hard read first, soft read on failure.** The decoder takes a 1-bit hard
   read or a 3-bit soft read through the same input LUT. A decode that fails
   is always reported, because early termination is exact. The controller can
-  then re-read soft.
+  then re-read soft. The report is a status beat after each page's data:
+  layers processed, converged, rescued by the chain fix, and check passes
+  (`rtl/README.md`, *Status beat*).
 * **Target platform:** AMD 7-series (Artix-7 / Kintex-7), 200 MHz, Nh = 64
   lanes, sized for 400 Mbit/s of sustained user data.
 
@@ -393,9 +395,30 @@ Each FIFO is just over 2 048 deep, so it tiles as 5 RAMB36 here; Vivado may
 pack it into 4.5. Without them (depth 0, a DMA engine buffering in external
 memory) the decoder needs 77.5 RAMB36.
 
-**Logic estimate (not synthesised):** about 110 LUTs and 90 FFs per lane at
-5/9/7, plus about 3.5 k LUTs for the two rotators and 1–2 k for control.
-That's roughly 12 k LUTs and 10 k FFs, with no DSPs.
+**Logic (Yosys `synth_xilinx -family xc7`, `syn/run_yosys.sh`):**
+
+| Part of the decoder | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
+|---|---|---|---|---|
+| 64 lanes (140 LUTs, 22 FFs each) | 8 960 | – | 1 408 | – |
+| core outside the lanes | 26 849 | 6 512 | 9 489 | 70.5 |
+| top: registers, debug counters, page FIFOs | ≈ 1 150 | 44 | ≈ 1 100 | 10 |
+| **decoder** | **≈ 37 000** | **≈ 6 550** | **≈ 12 000** | **80.5** |
+| encoder | 5 866 | 388 | 2 792 | 0 |
+
+* **Where the core's logic goes:** the two lane rotators are about 6.9 k LUTs
+  (6 stages × 576 2:1 muxes each, mapped stage by stage); the two group slots
+  hold 4 × 1 216 bits of C2V records in flip-flops, plus about 3.6 k LUTs of
+  slot selects; loader, output pass, early termination and chain fix make up
+  most of the rest.
+* **C2V records:** Yosys put the 228 × 1 216 b record RAM in LUT-RAM
+  (6.5 k LUTs) instead of block RAM, which is why the block-RAM total is
+  80.5 rather than the 87.5 of the table above. The time-multiplexed narrow
+  port of section 4.2 would put it in 8 RAMB36.
+* **Against the parts:** about 43.5 k LUTs in all is 69% of an XC7A100T and
+  92% of an XC7A75T; an XC7K70T (41 k LUTs) is too small. Yosys/ABC LUT
+  counts usually exceed Vivado's, so these are upper estimates. The earlier
+  hand estimate (12 k LUTs) left out the record slots, the loader and output
+  pass, and the control.
 
 ### 5.2 Throughput
 
@@ -722,7 +745,7 @@ The contract has six parts:
 | A10 | Error-rate figures from the C++ model are what the RTL will achieve | Holds if the RTL is bit-exact (section 7). |
 | A11 | FER is known to about 1e-6 by Monte-Carlo; lower rates come from importance sampling and trapping-set search | No hardware-speed emulation yet. |
 | A12 | Results measured on the previous code (c078fa0) carry over to the current one | Same construction except distinct shifts. Confirmed by the campaign on the current code: 1.2e-3 vs 1.3e-3 at 0.75%, the same iterations, and no failures at 0.60–0.65% in 10⁶ frames. |
-| A13 | Logic (LUT/FF) numbers are estimates | Not synthesised. Block-RAM numbers are exact tilings. |
+| A13 | Logic (LUT/FF) numbers come from Yosys | Vivado usually maps to fewer LUTs. Block-RAM numbers are exact tilings; no timing analysis yet. |
 
 ---
 
@@ -735,7 +758,7 @@ The contract has six parts:
 | Parity structure | Dual-diagonal (staircase) + chain-fix post-processing | Weight-3 parity columns (no chains) with a Richardson–Urbanke encoder | The staircase keeps the encoder a streaming accumulator. Its absorbing chains are removed by an exact post-processor that runs only on failure. |
 | Info construction | Greedy, girth 8, distinct shifts per column | PEG or random; allowing repeated shifts | Removes all 4- and 6-cycles and the info-bit + chain trapping sets at no cost. |
 | Decoding algorithm | Layered normalised min-sum, 3/4 | Offset min-sum; sum-product; flooding | Layered decoding needs fewer iterations than flooding (standard result; flooding isn't modelled here). Normalised beat offset-1 by about 0.0005 RBER. Min-sum is cheap in logic. |
-| Parallelism | Nh = 64 lanes, edge-serial | Nh = 32 (too slow), 128 (more RAM width and logic) | Meets 400 Mbit/s at 200 MHz to RBER ≈ 0.69%. 128 only if the clock is ≈ 150 MHz. |
+| Parallelism | Nh = 64 lanes, edge-serial | Nh = 32 (too slow), 128 (more RAM width and logic) | Meets 400 Mbit/s at 200 MHz to RBER ≈ 0.69%. 128 only if the clock is ≈ 150 MHz; it adds about 9 k LUTs of lanes and doubles the rotators. |
 | APP memory | One wide SDP RAM + Nh-wide rotator | z-wide rotator; 64 separate bank RAMs | A 64-way rotator instead of 256-way, and fewer RAMB36 (40 vs 64). |
 | C2V storage | Compressed records + 1 sign bit per edge, narrow time-shared port | Full messages per edge (7 b × 558 848 = 3.9 Mbit) | 836 kbit, about 4.7× less. The narrow port saves 9 RAMB36. |
 | LLR widths | 5/9/7 | 4/8/6 (−4.5 RAMB36, about −12% lane logic) | Hard read: about 7× lower FER and 15% fewer iterations at the waterfall edge. 3-bit soft read: no errors in 300 k at 1.67% raw BER, against FER 1.8e-2 at 4/8/6. 4/8/6 is a valid option when block RAM is tight and only hard reads matter. |
@@ -759,8 +782,9 @@ The contract has six parts:
   counters. The decoder runs the overlapped pipeline at about 9 030–9 120
   clocks per iteration, against the ideal 8 732, and spends 2 303 clocks per
   page on the combined output/load pass. Together they move the 400 Mbit/s
-  limit at 200 MHz from RBER ≈ 0.71% to ≈ 0.69%. The next step is synthesis
-  on the target part.
+  limit at 200 MHz from RBER ≈ 0.71% to ≈ 0.69%. Yosys synthesis puts the
+  decoder at about 43.5 k LUTs (section 5.1), so it needs an XC7A100T or
+  larger. Moving the C2V records to block RAM would save about 6.5 k LUTs.
 * **Real channel.** Asymmetric and retention/disturb error models, and soft-
   read threshold and LUT calibration. Current error rates assume BSC/AWGN
   (A3, A4).
@@ -772,7 +796,8 @@ The contract has six parts:
 * **Undetected errors.** No low-weight codeword with up to two info bits
   exists. A full minimum-distance bound was not computed; undetected errors
   have been 0 in all runs.
-* **Clock.** 200 MHz is an estimate until synthesis on the target part.
+* **Clock.** 200 MHz is an estimate until the RTL goes through Vivado
+  (Yosys gives resource counts, not timing).
 
 ---
 

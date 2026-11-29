@@ -298,23 +298,29 @@ the RTL default holds one hard-read page, which serves both modes (a soft page
 just overlaps less of its load with decoding). Both FIFOs are just over 2 048
 deep, so each tiles as 5 RAMB36 here; Vivado may pack them into 4.5.
 At 5/9/7, Nh = 32 needs 78.5 / 87.5 and Nh = 128 needs 104.5 / 113.5. At
-4/8/6 the figures are 77 / 86 and 97 / 106. Logic estimate for Nh = 64,
-not synthesised: about 100 LUTs and 80 FFs per lane, about 3 k LUTs for the
-two rotators (4:1 mux per LUT, 3 levels) and 1–2 k for control. That's
-roughly 11 k LUTs and 9 k FFs, and needs no DSPs.
+4/8/6 the figures are 77 / 86 and 97 / 106.
 
-| part | RAMB36 | LUTs | decoder (Nh = 64) uses |
-|---|---|---|---|
-| XC7A75T | 105 | 47 k | 83% / 92% of block RAM (79% / 88% at 4/8/6): tight next to a NAND and USB controller and the encoder |
-| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) |
-| **XC7K70T** | 135 | 41 k | 65% / 71% (61% / 68%) |
-| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% |
+**Logic (Yosys synthesis of the RTL, `syn/run_yosys.sh`):** the decoder
+(Nh = 64, 5/9/7) maps to about 37 k logic LUTs, 6.5 k LUTs of LUT-RAM (the
+C2V records, which Yosys put in LUT-RAM instead of block RAM) and 12 k
+flip-flops, with no DSPs; the 64 lanes are 9 k of those LUTs. The encoder is
+5.9 k LUTs and 2.8 k flip-flops. Yosys/ABC counts usually exceed Vivado's,
+so these are upper estimates; `rtl/README.md` has the breakdown. The earlier
+hand estimate (about 11 k LUTs) left out the record slots, the loader and
+output pass, and the chain-fix and early-termination control.
+
+| part | RAMB36 | LUTs | decoder (Nh = 64) uses: block RAM, hard / soft-page input FIFO (4/8/6) | LUTs |
+|---|---|---|---|---|
+| XC7A75T | 105 | 47 k | 83% / 92% (79% / 88%) | ≈ 92%: does not leave room for the rest |
+| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) | ≈ 69% |
+| XC7K70T | 135 | 41 k | 65% / 71% (61% / 68%) | ≈ 106%: does not fit |
+| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% | ≤ 43% |
 
 **Clock and lanes.** Block RAM isn't the limit. The datapath is short:
 subtract, saturate, 5-bit min compare, 4:1-mux rotator stages. 200 MHz is a
 realistic target on Kintex-7 (all grades) and Artix-7 -2/-3. On Artix-7 -1,
-plan for about 150–180 MHz. That is an engineering estimate until the RTL is
-synthesised. Iteration budget per page at 400 Mbit/s (8732 cycles/iteration at
+plan for about 150–180 MHz. That is an engineering estimate until the RTL
+goes through Vivado (Yosys gives no timing). Iteration budget per page at 400 Mbit/s (8732 cycles/iteration at
 Nh = 64), and the RBER where the measured cost reaches it:
 
 | clock | Nh = 64 budget | 400 Mbit/s up to RBER | Nh = 128 budget |
@@ -330,7 +336,8 @@ per page on the combined output/load pass, so its budget at 200 MHz is about
 RBER ≈ 0.69%, against ≈ 0.71% for the ideal pipeline (≈ 0.66% at 180 MHz,
 ≈ 0.60% at 150 MHz).
 
-Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or XC7K70T and up.**
+Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or larger.** The
+XC7K70T has the block RAM but not the LUTs (above).
 On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
 costs 17 more RAMB36 and about 6 k LUTs, and restores the margin.
 
@@ -618,6 +625,7 @@ docs/            architecture.md, figures/ (make_figures.py regenerates the SVG 
 rtl/             SystemVerilog encoder and decoder (AXI4-Stream + APB3, debug counters,
                  verified bit-exact against the model); see rtl/README.md
 tb/              also enc_tb.sv / dec_tb.sv and their run / regression scripts
+syn/             run_yosys.sh: 7-series resource estimate (sv2v + Yosys)
 codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem,
                  sched_nh64.mem, group_start_nh64.mem, qc_sched_nh64_pkg.sv)
 ```
@@ -629,5 +637,6 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
    failure logs with `qcldpc replay`.
 2. RTL: the encoder and the decoder are done and bit-exact (`rtl/README.md`):
    overlapped read/write pipeline, page buffers with the next page's load
-   overlapping the previous page's output. Next is synthesis on the target
-   part.
+   overlapping the previous page's output. Yosys synthesis gives the
+   resource counts (`syn/run_yosys.sh`). Next: move the C2V records to block
+   RAM (about −6.5 k LUTs), trim the control logic, and Vivado for timing.

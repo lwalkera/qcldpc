@@ -161,18 +161,23 @@ module qcldpc_dec_core
   end
 
   // ================================================================ helpers
-  /* verilator lint_off UNUSEDSIGNAL */
-  function automatic logic [NH*APP_W-1:0] rot_banks_r(input logic [NH*APP_W-1:0] w, input logic [WNH-1:0] r);
-    logic [2*NH*APP_W-1:0] ww;   // lane t <- bank (r + t) mod NH
-    ww = {w, w} >> (APP_W * int'(r));
-    return ww[NH*APP_W-1:0];
+  // Lane rotators: log2(NH) stages, each rotating by a constant 2^k lanes, so
+  // synthesis builds NH*APP_W 2:1 muxes per stage (no generic shifter).
+  localparam int NW = NH * APP_W;
+  function automatic logic [NW-1:0] rot_banks_r(input logic [NW-1:0] w, input logic [WNH-1:0] r);
+    logic [NW-1:0] x;            // lane t <- bank (r + t) mod NH
+    x = w;
+    for (int k = 0; k < WNH; k++)
+      if (NH > 1 && r[k]) x = (x >> (APP_W << k)) | (x << (NW - (APP_W << k)));
+    return x;
   endfunction
-  function automatic logic [NH*APP_W-1:0] rot_banks_l(input logic [NH*APP_W-1:0] w, input logic [WNH-1:0] r);
-    logic [2*NH*APP_W-1:0] ww;   // bank (r + t) mod NH <- lane t
-    ww = {w, w} << (APP_W * int'(r));
-    return ww[2*NH*APP_W-1 -: NH*APP_W];
+  function automatic logic [NW-1:0] rot_banks_l(input logic [NW-1:0] w, input logic [WNH-1:0] r);
+    logic [NW-1:0] x;            // bank (r + t) mod NH <- lane t
+    x = w;
+    for (int k = 0; k < WNH; k++)
+      if (NH > 1 && r[k]) x = (x << (APP_W << k)) | (x >> (NW - (APP_W << k)));
+    return x;
   endfunction
-  /* verilator lint_on UNUSEDSIGNAL */
   function automatic int popc(input logic [MB-1:0] v);
     int n = 0;
     for (int i = 0; i < MB; i++) n += int'(v[i]);
@@ -210,8 +215,8 @@ module qcldpc_dec_core
   logic [WBUF-1:0]   gb_cnt;
   logic [$clog2(NCHUNK+1)-1:0] chunk;
   logic [$clog2(CPC+1)-1:0]    chunk_in_col;
-  logic [2:0]        asm_pat [2][Z];   // read patterns of one block column, two buffers
-  logic              asm_sh  [2][CPC]; // chunk is shortened (loaded as +APP_MAX)
+  logic [1:0][Z-1:0][2:0] asm_pat;     // read patterns of one block column, two buffers
+  logic [1:0][CPC-1:0]    asm_sh;      // chunk is shortened (loaded as +APP_MAX)
   logic              asm_full[2];
   logic              ab_fill, ab_wr;   // assembler being filled / written
   logic [WG:0]       ld_a;
@@ -244,17 +249,27 @@ module qcldpc_dec_core
   wire ld_wr = ld_en && asm_full[ab_wr] &&
                (!out_pend || ld_col >= $bits(ld_col)'(KB) || $bits(ld_col)'(out_cols) > ld_col);
 
-  // LUT, applied as a column is written
+  if (CK % G != 0 || Z % CK != 0) begin : g_bad_ck
+    initial $fatal(1, "qcldpc_dec_core: CK must divide Z and be a multiple of G = Z / NH");
+  end
+
+  // LUT, applied as a column is written. Word ld_a takes patterns
+  // ld_a + G*b; the chunk of each is fixed by b because CK is a multiple of G.
   logic [APP_W-1:0] ld_word [NH];
+  logic [Z-1:0][2:0] ld_pats;          // the assembler being written
+  logic [CPC-1:0]    ld_sh;
+  assign ld_pats = asm_pat[ab_wr];
+  assign ld_sh   = asm_sh[ab_wr];
   always_comb begin
     for (int b = 0; b < NH; b++) begin
-      int               j;
       logic [2:0]       pat;
       logic [CH_W-1:0]  lv;
-      j   = int'(ld_a) + G * b;
-      pat = rd_soft ? asm_pat[ab_wr][j] : {2'b00, asm_pat[ab_wr][j][0]};
+      pat = '0;
+      for (int a = 0; a < G; a++)
+        if (ld_a == (WG+1)'(a)) pat = ld_pats[a + G * b];
+      if (!rd_soft) pat = {2'b00, pat[0]};
       lv  = rd_soft ? cfg_lut_soft[CH_W * int'(pat) +: CH_W] : cfg_lut_hard[CH_W * int'(pat[0]) +: CH_W];
-      ld_word[b] = asm_sh[ab_wr][j / CK] ? APP_W'(APP_MAX) : APP_W'($signed(lv));
+      ld_word[b] = ld_sh[(G * b) / CK] ? APP_W'(APP_MAX) : APP_W'($signed(lv));
     end
   end
 
@@ -327,8 +342,8 @@ module qcldpc_dec_core
   logic [WG-1:0]      slot_g     [2];
   logic [WN-1:0]      slot_n     [2];
   logic               slot_first [2], slot_last [2];
-  logic [NH*REC_W-1:0] rec_old   [2];   // phase 1: old record per slot
-  logic [NH*REC_W-1:0] rec_wr    [2];   // phase 2: new record per slot
+  logic [1:0][NH*REC_W-1:0] rec_old;   // phase 1: old record per slot
+  logic [1:0][NH*REC_W-1:0] rec_wr;    // phase 2: new record per slot
 
   // ================================================================ write engine
   logic               w_head;           // next slot to write
@@ -375,6 +390,8 @@ module qcldpc_dec_core
   wire  first_e2 = e2 == '0;
   assign lane_l = rot_banks_r(app_rdata, rot2);
 
+  wire [NH*REC_W-1:0] rec_rd_sel = rec_old[slot2];   // one slot select per word, then per-lane slices
+  wire [NH*REC_W-1:0] rec_wr_sel = rec_wr[wslot2];
   for (genvar t = 0; t < NH; t++) begin : g_lane
     wire [APP_W:0] qe = q2[t*(APP_W+1) +: (APP_W+1)];
     logic unused_par;
@@ -382,11 +399,11 @@ module qcldpc_dec_core
       .clk,
       .rd_start(first_e2), .rd_en(in_rd2), .rd_e(IDX_W'(e2)),
       .rd_l($signed(lane_l[t*APP_W +: APP_W])),
-      .rd_rec(fi2 ? '0 : rec_old[slot2][t*REC_W +: REC_W]),
+      .rd_rec(fi2 ? '0 : rec_rd_sel[t*REC_W +: REC_W]),
       .rd_sgn(fi2 ? 1'b0 : sgn2[t]),
       .rd_q(lane_q[t*APP_W +: APP_W]), .rd_hd(lane_hd[t]), .rd_snew(lane_snew[t]),
       .new_rec(rec_new[t*REC_W +: REC_W]), .row_par(unused_par),
-      .wr_en(wv2), .wr_e(IDX_W'(we2)), .wr_rec(rec_wr[wslot2][t*REC_W +: REC_W]),
+      .wr_en(wv2), .wr_e(IDX_W'(we2)), .wr_rec(rec_wr_sel[t*REC_W +: REC_W]),
       .wr_q($signed(qe[APP_W-1:0])), .wr_hd(qe[APP_W]),
       .wr_a(lane_a[t*APP_W +: APP_W]), .wr_flip(lane_flip[t])
     );
@@ -482,7 +499,7 @@ module qcldpc_dec_core
   logic                           or_buf;
   logic                           orv, orv_last, orv_buf;   // read data arriving this cycle
   logic [WG-1:0]                  orv_a;
-  logic [Z-1:0]                   obits [2];
+  logic [1:0][Z-1:0]              obits;
   logic                           obuf_full [2];
   logic                           oe_buf;        // send side
   logic [$clog2(OBPB+1)-1:0]      ob;
@@ -626,7 +643,8 @@ module qcldpc_dec_core
         p_fi     <= re_req_fi;
         p_mode   <= re_req_mode;
         if (re_req_mode == M_RD) begin
-          rec_old[re_req_slot]    <= rec_mem[int'(re_req_l) * G + int'(re_req_g)];
+          for (int k = 0; k < 2; k++)
+            if (re_req_slot == 1'(k)) rec_old[k] <= rec_mem[int'(re_req_l) * G + int'(re_req_g)];
           slot_busy[re_req_slot]  <= 1'b1;
           slot_l[re_req_slot]     <= re_req_l;
           slot_g[re_req_slot]     <= re_req_g;
@@ -673,7 +691,8 @@ module qcldpc_dec_core
       // group finished
       if (fin) begin
         if (fin_mode == M_RD) begin
-          rec_wr[fin_slot]     <= rec_new;
+          for (int k = 0; k < 2; k++)
+            if (fin_slot == 1'(k)) rec_wr[k] <= rec_new;
           slot_ready[fin_slot] <= 1'b1;
         end else begin
           sat_par  <= par_acc;
@@ -1170,9 +1189,14 @@ module qcldpc_dec_core
       end
       // a chunk into the assembler being filled
       if (can_emit) begin
-        for (int p = 0; p < CK; p++)
-          asm_pat[ab_fill][int'(chunk_in_col) * CK + p] <= rd_soft ? gb[3*p +: 3] : {2'b00, gb[p]};
-        asm_sh[ab_fill][int'(chunk_in_col)] <= chunk_short;
+        for (int c = 0; c < CPC; c++)   // constant indices: one enable per chunk slot
+          if (chunk_in_col == $bits(chunk_in_col)'(c)) begin
+            for (int p = 0; p < CK; p++)
+              for (int k = 0; k < 2; k++)
+                if (ab_fill == 1'(k)) asm_pat[k][c * CK + p] <= rd_soft ? gb[3*p +: 3] : {2'b00, gb[p]};
+            for (int k = 0; k < 2; k++)
+              if (ab_fill == 1'(k)) asm_sh[k][c] <= chunk_short;
+          end
         chunk <= chunk + 1'b1;
         if (chunk_in_col == $bits(chunk_in_col)'(CPC - 1)) begin
           chunk_in_col      <= '0;
@@ -1230,7 +1254,12 @@ module qcldpc_dec_core
         end
       end
       if (orv) begin
-        for (int b = 0; b < NH; b++) obits[orv_buf][int'(orv_a) + G * b] <= app_rdata[b*APP_W + APP_W - 1];
+        // constant bit indices: one decoded write enable per word position
+        for (int a = 0; a < G; a++)
+          if (orv_a == WG'(a))
+            for (int k = 0; k < 2; k++)
+              if (orv_buf == 1'(k))
+                for (int b = 0; b < NH; b++) obits[k][a + G * b] <= app_rdata[b*APP_W + APP_W - 1];
         if (orv_last) obuf_full[orv_buf] <= 1'b1;
       end
       // send side

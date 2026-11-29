@@ -112,10 +112,9 @@ the 8-bit runs had random gaps).
    `Z / DATA_W` beats per block.
 4. **Output FIFO:** absorbs output backpressure.
 
-**Estimated resources:** about 1 k LUTs for the 256-bit barrel rotator. The
-λ RAM takes 4 RAMB36 at 512 × 72, or LUT-RAM. The column ROM, 517 × 60 b,
-takes about 2 RAMB36. The output FIFO uses LUT-RAM. These aren't synthesised
-yet.
+**Resources (Yosys, see *Synthesis* below):** 5.9 k LUTs, 2.8 k flip-flops,
+0.4 k LUTs of LUT-RAM (the λ RAM) and no block RAM; the column ROM (517 × 60 b)
+maps to logic. Vivado might put the ROM in about 2 RAMB36.
 
 ### Register map
 
@@ -198,10 +197,24 @@ Bit-exact with `FixedDecoder`. The core implements:
   carries it through the input FIFO. The layout is described below under
   *Read-pattern layout*.
 * **Output `m_axis`:** the decoded info, 16 528 B in byte order (2 066 beats
-  at 64 bits), then one status beat with `tlast`. The status beat holds
-  [15:0] layers processed, [16] converged, [17] rescued by the chain fix and
-  [31:24] check passes. A failed decode still delivers its hard decisions,
-  flagged as not converged.
+  at 64 bits), then one status beat with `tlast` (below). A failed decode
+  still delivers its hard decisions, flagged as not converged.
+
+**Status beat:** the last beat of every frame, and the only one with `tlast`.
+
+| Bits | Field | Meaning |
+|---|---|---|
+| [15:0] | layers processed | Layers decoded (MB = 57 per iteration): iterations used = ⌈layers / 57⌉. A frame that hits the limit shows 57 × the limit, for example 1 710 at 30 iterations. |
+| [16] | converged | 1: the hard decision satisfies every parity check (exact, `flags + check` early termination or a successful chain fix). 0: decode failed. The info bytes before it are the best-effort hard decisions. |
+| [17] | rescued | 1: the iteration limit was hit and the parity-chain fix then produced a valid codeword (frames with [17] set also have [16] set). |
+| [23:18] | — | 0 |
+| [31:24] | check passes | Early-termination read-only check passes run, saturating at 255. |
+| [DATA_W−1:32] | — | 0 |
+
+The same fields, in the same positions, are kept in `LAST_RESULT` (0x050).
+A frame with [16] = 0 also counts in `FRAMES_FAILED` and sets
+`STATUS.DECODE_FAIL`; one with [17] = 1 counts in `FRAMES_RESCUED`. In a NAND
+controller, [16] = 0 is the cue for a soft re-read.
 
 **Read-pattern layout on `s_axis`:**
 * **Codeword bit order:** transmitted order, the same as the encoder output
@@ -303,7 +316,8 @@ vectors):
 * **Per page at 200 MHz:** about 7.0 iterations fit the 400 Mbit/s budget,
   enough up to RBER ≈ 0.69% (`docs/architecture.md` §5.2).
 
-Next: synthesis on the target part.
+Next: the C2V records in block RAM (time-multiplexed narrow port, about
+−6.5 k LUTs, +8 RAMB36), trimming the control logic, and Vivado for timing.
 
 ### Register map
 
@@ -399,3 +413,36 @@ All 16 runs pass.
 
 Not covered: a stream mixing hard and soft frames (each vector set has one
 read mode), and early termination switched off.
+
+## Synthesis (resource estimate)
+
+```
+syn/run_yosys.sh dec work_dir [path/to/sv2v]    # about 6 minutes, 1.4 GB
+syn/run_yosys.sh enc work_dir [path/to/sv2v]
+```
+
+The script converts the RTL with [sv2v](https://github.com/zachjs/sv2v)
+(v0.0.12 tested), maps it with Yosys (0.33 tested) `synth_xilinx -family
+xc7`, and prints LUTs, LUT-RAM, flip-flops and block RAM per module. It gives
+no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
+
+| Module | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
+|---|---|---|---|---|
+| `qcldpc_dec_lane` (× 64) | 140 | – | 22 | – |
+| `qcldpc_dec_core` without the lanes | 26 849 | 6 512 | 9 489 | 70.5 |
+| `qcldpc_dec_top` with FIFOs and counters | ≈ 1 150 | 44 | ≈ 1 100 | 10 |
+| **decoder** | **≈ 37 000** | **≈ 6 550** | **≈ 12 000** | **80.5** |
+| encoder (`qcldpc_enc_top`) | 5 866 | 388 | 2 792 | 0 |
+
+* **Block RAM:** APP 40, C2V signs 18, Q buffer 9, schedule ROM and chain-fix
+  flip list 3.5, page FIFOs 10. The C2V records (228 × 1 216 b) went to
+  LUT-RAM; `qcldpc info` assumes the planned 8 RAMB36 for them.
+* **Largest logic in the core:** the two lane rotators (about 6.9 k LUTs) and
+  the two group slots' C2V records (4 × 1 216 flip-flops, about 3.6 k LUTs of
+  selects).
+* **Coding style matters here.** Wide arrays are written with constant
+  indices (a loop over the possible index values with an enable) and the
+  rotators are written as fixed-distance stages. Written with variable
+  indices or a generic shift, the same logic synthesised to about 190 k LUTs
+  in Yosys.
+
