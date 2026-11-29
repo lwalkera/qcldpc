@@ -23,4 +23,8 @@ package qc_code_pkg;
   localparam int ENC_DV     = 4;
   localparam int W_ENC_ENTRY = 15;
   localparam int W_ENC_WORD = 60;
+  // layer_offset.mem: MB + 1 entries, first schedule entry of each layer
+  // (the same in every schedule), last = NUM_CIRC
+  localparam int W_EOFF     = 12;
+  // col_layer_mask.mem: NB lines of MB bits, bit l set if column c is in layer l
 endpackage

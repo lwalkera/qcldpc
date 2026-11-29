@@ -105,7 +105,7 @@ decoder:
 * **C2V storage:** compressed per row (min1, min2, idx, sign-product: 19 b at
   5/9/7, 17 b at 4/8/6)
   plus one sign bit per edge.
-* **Min-sum variant:** normalised 3/4 (`m - (m>>2)`), with stored values taken
+* **Min-sum variant:** normalised 3/4 (`(3·m) >> 2`, rounding down), with stored values taken
   after normalisation. Offset-1 lost about 0.0005 RBER on hard reads.
 * **Early termination (`flags+check`, exact):** one *verified* flag per layer,
   so 57 bits. A layer is verified when the parity of the APP signs it writes is
@@ -598,9 +598,9 @@ src/             code.cpp (construction, cycles, I/O, RTL export) encoder.cpp de
 tests/           test_qcldpc.cpp
 tb/              vec_replay_tb.sv, run_vectors.sh (Verilator replay of a vector set)
 docs/            architecture.md, figures/ (make_figures.py regenerates the SVG charts)
-rtl/             SystemVerilog: encoder (AXI4-Stream + APB3, verified), common FIFO and
-                 debug counters; see rtl/README.md
-tb/              also enc_tb.sv, run_enc.sh, run_enc_regress.sh (encoder RTL testbench)
+rtl/             SystemVerilog encoder and decoder (AXI4-Stream + APB3, debug counters,
+                 verified bit-exact against the model); see rtl/README.md
+tb/              also enc_tb.sv / dec_tb.sv and their run / regression scripts
 codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem,
                  sched_nh64.mem, group_start_nh64.mem, qc_sched_nh64_pkg.sv)
 ```
@@ -610,6 +610,6 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
 1. Error floor: fold in the Windows campaign (deep FER, 5/9/7-bit and float
    comparison, soft read, larger `chains` / `tsearch` runs). Classify its
    failure logs with `qcldpc replay`.
-2. RTL: the encoder is done (`rtl/README.md`). Next is the decoder datapath
-   (lane CNU, rotator, RAM banks, control from `sched_nh64.mem` and
-   `group_start_nh64.mem`), checked against `qcldpc vectors`.
+2. RTL: the encoder and a first, non-overlapped decoder are done and
+   bit-exact (`rtl/README.md`). Next are the overlapped decoder pipeline, an
+   input page buffer so load and output overlap decoding, and synthesis.

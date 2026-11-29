@@ -367,6 +367,10 @@ void QcCode::export_rtl(const std::string& dir) const {
       << "  localparam int ENC_DV     = " << enc_dv << ";\n"
       << "  localparam int W_ENC_ENTRY = " << went << ";\n"
       << "  localparam int W_ENC_WORD = " << went * enc_dv << ";\n"
+      << "  // layer_offset.mem: MB + 1 entries, first schedule entry of each layer\n"
+      << "  // (the same in every schedule), last = NUM_CIRC\n"
+      << "  localparam int W_EOFF     = " << clog2(base_edges() + 1) << ";\n"
+      << "  // col_layer_mask.mem: NB lines of MB bits, bit l set if column c is in layer l\n"
       << "endpackage\n";
   }
   {
@@ -393,6 +397,33 @@ void QcCode::export_rtl(const std::string& dir) const {
       for (int d = 0; d < hexd; ++d) {
         int x = 0;
         for (int b = 0; b < 4; ++b) x |= w[size_t(d) * 4 + b] << b;
+        line[hexd - 1 - d] = "0123456789abcdef"[x];
+      }
+      f << line << '\n';
+    }
+  }
+  {
+    std::ofstream f(fs::path(dir) / "layer_offset.mem");
+    const int hexd = (clog2(base_edges() + 1) + 3) / 4;
+    long off = 0;
+    for (int l = 0; l <= mb; ++l) {
+      char buf[32];
+      std::snprintf(buf, sizeof buf, "%0*lx\n", hexd, off);
+      f << buf;
+      if (l < mb) off += long(layers[l].size());
+    }
+  }
+  {
+    std::ofstream f(fs::path(dir) / "col_layer_mask.mem");
+    const int hexd = (mb + 3) / 4;
+    std::vector<std::vector<uint8_t>> m(nb, std::vector<uint8_t>(size_t(hexd) * 4, 0));
+    for (int l = 0; l < mb; ++l)
+      for (const Edge& e : layers[l]) m[e.col][l] = 1;
+    for (const auto& bits : m) {
+      std::string line(hexd, '0');
+      for (int d = 0; d < hexd; ++d) {
+        int x = 0;
+        for (int b = 0; b < 4; ++b) x |= bits[size_t(d) * 4 + b] << b;
         line[hexd - 1 - d] = "0123456789abcdef"[x];
       }
       f << line << '\n';

@@ -249,7 +249,8 @@ so the first minimum wins:
 `idx = |Q| < min1 ? e : idx`. The lane also accumulates the sign product and
 the row parity of the APP signs it read.
 
-**Commit:** `min = m − (m >> 2)` (normalised min-sum, factor 3/4). The values
+**Commit:** `min = (3·m) >> 2` (normalised min-sum, factor 3/4, rounding down;
+for example m = 1 gives 0). The values
 are stored after normalisation.
 
 **Phase 2, write (one edge per clock):** R_new as above from the new record,
@@ -622,7 +623,7 @@ The contract has six parts:
    Shortened bits load +APP_MAX.
 2. **Arithmetic.** As in section 4.3: symmetric saturation, magnitudes
    clipped to the C2V width before the strict-`<` min compare, normalisation
-   `m − (m >> 2)` after min tracking, LLR > 0 means bit 0.
+   `(3·m) >> 2` after min tracking, LLR > 0 means bit 0.
 3. **Order.** Layer order is the code's. Edge and group order follow the
    schedule ROMs (`sched_nh64.mem`, `group_start_nh64.mem`). Outputs don't
    depend on them, but the stored min1 index does.
@@ -687,11 +688,12 @@ The contract has six parts:
 * **Soft-read calibration on a device.** The defaults (0.4σ, 15,10,6,2) are
   tuned on the AWGN model. Real threshold placement and LUT values need
   characterisation data. Section 6.6 shows how sensitive both are.
-* **RTL.** The encoder is implemented and verified bit-exact in Verilator
-  (`rtl/README.md`): AXI4-Stream in and out, APB3 registers, debug counters.
-  Next is the decoder: lanes, rotators, memories, schedule control,
-  early-termination FSM, chain-fix FSM. It will be verified against
-  `qcldpc vectors` in Verilator.
+* **RTL.** The encoder and decoder are implemented and verified bit-exact in
+  Verilator (`rtl/README.md`): AXI4-Stream in and out, APB3 registers, debug
+  counters. The decoder's first version processes one group at a time, about
+  20 600 clocks per iteration against 8 732 for the overlapped pipeline. The
+  next steps are the overlapped pipeline, page load and output overlapped with
+  decoding, and synthesis on the target part.
 * **Real channel.** Asymmetric and retention/disturb error models, and soft-
   read threshold and LUT calibration. Current error rates assume BSC/AWGN
   (A3, A4).

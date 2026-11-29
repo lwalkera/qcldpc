@@ -7,7 +7,7 @@ model. The algorithm and architecture are in
 | Block | Status | Top module |
 |---|---|---|
 | Encoder | **implemented, verified** against `qcldpc vectors` | `enc/qcldpc_enc_top.sv` |
-| Decoder | planned (see *Decoder: planned interfaces* below) | — |
+| Decoder | **implemented, verified** bit-exact; first version without read/write overlap (see below) | `dec/qcldpc_dec_top.sv` |
 
 ```
 rtl/
@@ -15,16 +15,27 @@ rtl/
   common/qcldpc_sync_fifo.sv   valid/ready FIFO with level, high-water and full-cycle debug outputs
   enc/qcldpc_enc_core.sv       streaming encoder core
   enc/qcldpc_enc_top.sv        AXI4-Stream + APB3 wrapper, output FIFO, registers, debug counters
+  dec/qcldpc_dec_lane.sv       one check-node lane: phase-1 / phase-2 arithmetic, min tracking
+  dec/qcldpc_dec_core.sv       decoder core: load, pass engine, ET, check passes, chain fix, output
+  dec/qcldpc_dec_top.sv        AXI4-Stream + APB3 wrapper, input/output FIFOs, registers, debug counters
   lint.vlt                     Verilator waivers (generated packages only)
 tb/
   enc_tb.sv, run_enc.sh        clocked encoder testbench (Verilator --binary --timing)
   run_enc_regress.sh           lint + testbench across widths, FIFO depths, DEBUG, stall patterns
+  dec_tb.sv, run_dec.sh        decoder testbench: core or top, event-by-event trace comparison
+  run_dec_regress.sh           lint + 4 vector sets x {core, top}
 ```
 
 The code-specific parts come from the model and are never hand-edited:
 * `qc_code_pkg.sv`: code dimensions, parity-structure parameters, ROM word
   formats.
-* `enc_columns.mem`: the (layer, shift) pairs of every info column.
+* `enc_columns.mem`: the (layer, shift) pairs of every info column (encoder).
+* `layer_offset.mem`: each layer's first entry in the schedule ROM
+  (decoder).
+* `col_layer_mask.mem`: per column, the mask of layers containing it
+  (decoder early termination).
+* `sched_nh<N>.mem`, `group_start_nh<N>.mem`: the decoder schedule for N
+  lanes.
 
 `qcldpc build --export DIR` writes them for a code, and every `qcldpc vectors`
 set includes them. The default code's copies are in `codes/rtl_z256/`.
@@ -156,31 +167,144 @@ and output backpressure, and runs these checks:
 All runs pass at `DATA_W` 8–128, FIFO depth 4–32, `DEBUG` on and off, and
 0–80% gaps and stalls.
 
-## Decoder: planned interfaces
+## Decoder: `qcldpc_dec_top`
 
-These follow the same conventions. They are written down here so the
-decoder RTL and its testbench start from an agreed contract.
+Bit-exact with `FixedDecoder`. The core implements:
+* the schedule order;
+* layered normalised min-sum at 5/9/7;
+* `flags + check` early termination with read-only check passes;
+* parity-chain post-processing;
+* the input LUT;
+* separate hard and soft iteration limits.
 
-* **Input `s_axis`:** the read patterns of one page in transmitted order,
-  READ_BITS (1 or 3) bits per codeword bit, packed LSB-first. The frame
-  length is `N_TX · READ_BITS / DATA_W` beats, and the read mode comes from
-  CTRL.
-* **Output `m_axis`:** the decoded info, 16 528 B, followed by one status
-  beat: converged, chain-fix used, layers processed, iterations. A decode
-  that fails still delivers its data, flagged.
-* **APB:**
-  * CTRL / STATUS / IRQ as above;
-  * `READ_MODE`;
-  * the LLR LUT (8 × 5-bit entries);
-  * iteration limits (hard 30, soft 50);
-  * ET check threshold K;
-  * chain-fix enable;
-  * per-frame result registers.
-* **Debug counters:**
-  * at the input buffer, output buffer and Q FIFO: level, high-water and full
-    cycles;
-  * stream beats and stalls;
-  * frames converged / failed / rescued by chain fix;
-  * ET check passes;
-  * iteration histogram buckets;
-  * last-frame cycles.
+| Parameter | Default | |
+|---|---|---|
+| `NH` | 64 | lanes (G = Z / NH groups per layer) |
+| `DATA_W` | 64 | stream width, 32 or 64 |
+| `CH_W` / `APP_W` / `C2V_W` | 5 / 9 / 7 | LLR widths (4 / 8 / 6 to save block RAM) |
+| `IN_FIFO_DEPTH`, `OUT_FIFO_DEPTH` | 64, 64 | stream FIFOs, beats |
+| `DEBUG` | 1 | debug counters |
+| `SCHED_FILE`, `GSTART_FILE`, `LOFF_FILE`, `CMASK_FILE` | | ROM images: schedule order, group starts, layer offsets, column-to-layer masks |
+
+**Streams:**
+* **Input `s_axis`:** one page of read patterns in transmitted order,
+  `READ_BITS` (1 or 3, from `CTRL.READ_MODE`) bits per codeword bit, packed
+  LSB-first across beats. That is `N_TX · READ_BITS / DATA_W` beats per frame:
+  2 294 for a hard read or 6 882 for a soft read, at 64 bits.
+* **Output `m_axis`:** the decoded info, 16 528 B in byte order (2 066 beats
+  at 64 bits), then one status beat with `tlast`. The status beat holds
+  [15:0] layers processed, [16] converged, [17] rescued by the chain fix and
+  [31:24] check passes. A failed decode still delivers its hard decisions,
+  flagged as not converged.
+
+**Inside:**
+1. **Page load:** the read patterns go through a gearbox and the LLR LUT, 64
+   LLRs per clock, are assembled per block column, and are written to the APP
+   RAM. The shortened bits are loaded as +APP_MAX.
+2. **Pass engine:** a two-stage engine that streams one group's edges, in
+   schedule order, through the 64 lanes (`qcldpc_dec_lane`). It runs in three
+   modes:
+   * phase-1 read: Q, min tracking and new signs;
+   * phase-2 write-back;
+   * read-only row parity, for check passes and chain-fix sweeps.
+3. **Memories:**
+   * APP RAM: 2 296 × 576 b;
+   * C2V records: 228 × 64 × 19 b;
+   * C2V signs: 8 732 × 64 b;
+   * Q buffer: 39 × 64 × 10 b.
+
+   Iteration 0 treats the record and sign RAMs as zero instead of clearing
+   them.
+4. **Frame FSM:** load → layers, with early-termination bookkeeping and check
+   passes → chain fix → output.
+
+**Status:** this first version runs one group at a time (read, commit, write)
+without read/write overlap. That is sequentially exact by construction, but
+slow, at about 20 600 clocks per iteration against 8 732 for the overlapped
+pipeline of `docs/architecture.md` §4.4. Measured:
+* **Load:** 4 593 clocks for a hard read, 9 179 for a soft read.
+* **Output:** 4 652 clocks.
+
+Next:
+1. The overlapped pipeline, which the hazard-free schedule allows without
+   stall logic.
+2. Page load and output overlapped with decoding, using an input page buffer.
+3. Synthesis on the target part.
+
+### Register map
+
+| Offset | Name | Access | Content |
+|---|---|---|---|
+| 0x000 | ID | RO | `0x51444543` ("QDEC") |
+| 0x004 | VERSION | RO | `0x00010000` |
+| 0x008 | CTRL | RW | [0] ENABLE: accept frames (reset 1). [1] SOFT_RESET. [2] DBG_CLEAR. [4] READ_MODE: 0 hard 1-bit, 1 soft 3-bit (reset 0). [5] ET_EN (reset 1). [6] CHAIN_FIX_EN (reset 1). |
+| 0x00C | STATUS | RO / W1C | [0] BUSY, [2:1] PHASE (0 idle, 1 load, 2 decode, 3 output). Sticky, W1C: [8] ERR_TLAST_EARLY, [9] ERR_TLAST_MISSING, [10] DECODE_FAIL (a frame did not converge), [11] FRAME_DONE. |
+| 0x010 | FRAMES | RO | frames decoded |
+| 0x014 | CFG0 | RO | [15:0] Z, [31:16] DATA_W |
+| 0x018 | CFG1 | RO | [15:0] KB, [31:16] MB |
+| 0x01C | CFG2 | RO | [7:0] NH, [11:8] CH_W, [15:12] APP_W, [19:16] C2V_W |
+| 0x020 | CAPS | RO | [0] DEBUG present |
+| 0x024 | IRQ_EN | RW | [11:8]: enables for STATUS[11:8] |
+| 0x028 | FIFO_DEPTHS | RO | [15:0] input FIFO, [31:16] output FIFO |
+| 0x030 | ITER_LIMIT | RW | [7:0] hard read (reset 30), [15:8] soft read (reset 50) |
+| 0x034 | ET_K | RW | [6:0] check pass when at most this many layers are unverified (reset 4) |
+| 0x040 | LUT_HARD | RW | [7:0] entry 0, [15:8] entry 1. Signed, low CH_W bits used. Reset +15, −15. |
+| 0x044 | LUT_SOFT_LO | RW | entries 0–3, a byte each (reset 15, 10, 6, 2) |
+| 0x048 | LUT_SOFT_HI | RW | entries 4–7 (reset −2, −6, −10, −15) |
+| 0x050 | LAST_RESULT | RO | last frame: [15:0] layers, [16] converged, [17] rescued, [31:24] check passes |
+| 0x054 | FRAMES_FAILED | RO | frames not converged |
+| 0x058 | FRAMES_RESCUED | RO | frames rescued by the chain fix |
+
+The configuration is sampled when a frame's first beat is accepted.
+
+### Debug counters (`DEBUG = 1`)
+
+| Offset | Name | Counts |
+|---|---|---|
+| 0x100 | DBG_IN_BEATS | `s_axis` beats accepted |
+| 0x104 | DBG_IN_STALL | cycles `s_axis_tvalid` and not `tready` |
+| 0x108 | DBG_IN_FIFO_LEVEL | input FIFO occupancy now |
+| 0x10C | DBG_IN_FIFO_MAX | input FIFO high-water mark |
+| 0x110 | DBG_IN_FIFO_FULL | cycles the input FIFO was full |
+| 0x114 | DBG_OUT_BEATS | `m_axis` beats delivered, status beats included |
+| 0x118 | DBG_OUT_BACKPRESSURE | cycles `m_axis_tvalid` and not `tready` |
+| 0x11C | DBG_OUT_FIFO_LEVEL | output FIFO occupancy now |
+| 0x120 | DBG_OUT_FIFO_MAX | output FIFO high-water mark |
+| 0x124 | DBG_OUT_FIFO_FULL | cycles the output FIFO was full |
+| 0x128 | DBG_LOAD_CYCLES | cycles in page load |
+| 0x12C | DBG_DECODE_CYCLES | cycles decoding, chain fix included |
+| 0x130 | DBG_OUTPUT_CYCLES | cycles in output |
+| 0x134 | DBG_LAST_FRAME_CYCLES | first input beat to status beat, last frame |
+| 0x138 | DBG_LAYERS | layers processed |
+| 0x13C | DBG_CHECK_PASSES | early-termination read-only check passes |
+| 0x140 | DBG_FRAMES_CONVERGED | frames converged |
+| 0x144–0x150 | DBG_ITER_HIST0–3 | frames by iterations used: ≤ 2, 3–5, 6–10, > 10 |
+
+### Verification
+
+```
+./build/qcldpc vectors --points 0,0.003 --out vdec        # any vector set
+tb/run_dec.sh vdec [core|top] [-- +first=N +count=N +out_stall=PCT]
+tb/run_dec_regress.sh build/qcldpc work_dir                # lint + 4 sets x {core, top}
+```
+
+`dec_tb` streams each frame's `read.mem` in and checks these, in order and
+event by event, against the model's dumps:
+* every APP write;
+* every C2V record commit;
+* every layer's early-termination flag;
+* every check pass;
+* every chain-fix flip;
+* the decoded bytes and the status beat.
+
+In `top` mode it also configures the core over APB (read mode, LUT, limits,
+ET, chain fix) and checks the result registers, STATUS, IRQ and the debug
+counters against exact expected sums.
+
+The regression covers four sets:
+* hard reads that converge;
+* a hard read that fails, where the chain fix gives up;
+* 3-bit soft reads at the comfortable point and at the waterfall edge;
+* planted parity chains, which the chain fix rescues with matching flips.
+
+All pass, against both the core and the top.
