@@ -5,6 +5,12 @@ large codeword per NAND page (16 KiB user data + 144 B metadata, all ECC-protect
 written as the bit-exact golden model for a future, logic-lean SystemVerilog
 implementation.
 
+**Architecture document:** [`docs/architecture.md`](docs/architecture.md)
+covers the encoder and decoder block diagrams, memories, datapath, schedule,
+early termination and post-processing. It also has resources, correctability
+and error-floor charts, the bit-exact RTL contract, assumptions and
+trade-offs.
+
 ```
 cmake -S . -B build && cmake --build build -j && ./build/qcldpc_tests
 ./build/qcldpc info                                   # default code + HW estimate
@@ -513,6 +519,7 @@ src/             code.cpp (construction, cycles, I/O, RTL export) encoder.cpp de
                  vectors.cpp (testbench vector dump) fpga.cpp (7-series block-RAM map) main.cpp
 tests/           test_qcldpc.cpp
 tb/              vec_replay_tb.sv, run_vectors.sh (Verilator replay of a vector set)
+docs/            architecture.md, figures/ (make_figures.py regenerates the SVG charts)
 codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem,
                  sched_nh64.mem, group_start_nh64.mem, qc_sched_nh64_pkg.sv)
 ```
