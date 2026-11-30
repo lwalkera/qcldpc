@@ -27,6 +27,10 @@ struct VectorConfig {
   PipeParams pipe;              // for the exported schedule package (nh is taken from dec)
   int plant_chain = 0;          // > 0: also flip a run of this many consecutive dual-diagonal
                                 // parity bits (random start and offset) in every frame
+  int plant_kb_chain = 0;       // > 0: also flip a column-kb bit at a random offset j and two runs
+                                // of this many staircase bits that end on its rows in layers x_row
+                                // and mb-1, so it stays wrong and the chain fix can only clear it
+                                // through a kb candidate
 };
 
 // Writes, under dir:

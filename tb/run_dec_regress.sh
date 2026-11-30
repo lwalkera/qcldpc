@@ -11,6 +11,8 @@
 #   hardfail  RBER 0.006 (converges) + 0.0085 (fails; chain fix gives up)
 #   soft      3-bit soft read at 4.4 dB and 3.85 dB (50-iteration limit)
 #   chain     planted 6-bit parity chains (chain fix rescues, post flips)
+#   kbchain   a column-kb bit held wrong by two planted chains (rescued only
+#             through a kb candidate: working-set toggles)
 # Usage: tb/run_dec_regress.sh <qcldpc binary> <work dir>
 set -euo pipefail
 bin=$(realpath "${1:?usage: $0 <qcldpc binary> <work dir>}")
@@ -37,9 +39,10 @@ gen hard     --points 0,0.003
 gen hardfail --points 0.006,0.0085
 gen soft     --channel awgn --points 4.4,3.85
 gen chain    --points 0,0.003 --plant-chain 6
+gen kbchain  --points 0,0.003 --plant-kb-chain 6
 
 fail=0
-for set in hard hardfail soft chain; do
+for set in hard hardfail soft chain kbchain; do
   for dut in core top top0 topsmall; do
     case "$dut" in
       core)     args=(+repeat=2 +in_gap=10 +out_stall=20);;

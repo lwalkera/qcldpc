@@ -796,9 +796,9 @@ The contract has six parts:
   per level with routing). The layer-end early-termination update is
   precomputed while the layer is written (3–6 levels at the end), and a
   check pass selects its next layer over two clocks (7 levels). The chain
-  fix still reaches 20; it runs only after a failed decode and could be
-  constrained as multicycle. Vivado is needed to
-  confirm.
+  fix, which runs only after a failed decode, takes extra clocks per step
+  and reaches at most 14; other control logic reaches 11. Vivado is needed
+  to confirm.
 * **Real channel.** Asymmetric and retention/disturb error models, and soft-
   read threshold and LUT calibration. Current error rates assume BSC/AWGN
   (A3, A4).

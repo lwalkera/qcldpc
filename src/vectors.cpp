@@ -297,6 +297,21 @@ std::string write_test_vectors(const QcCode& q, const VectorConfig& vc, const st
         }
       }
 
+      if (vc.plant_kb_chain > 0) {   // kb bit j + runs ending on its rows in layers x_row and mb-1
+        const int k = std::min(vc.plant_kb_chain, (q.mb - 2 - q.x_row) / 2);
+        const int j = int(rng() % uint64_t(q.z));
+        const int tx_ = (j - q.p0_s_mid + q.z) % q.z;  // row offset of kb's bit j in layer x_row
+        const int tl = (j - q.p0_s_end + q.z) % q.z;   // ... and in layer mb-1
+        std::vector<int> bits{q.kb * q.z + j};
+        // staircase column kb+r covers rows r-1 and r
+        for (int i = 1; i <= k; ++i) bits.push_back((q.kb + q.x_row + i) * q.z + tx_);   // rows x_row .. x_row+k
+        for (int i = 0; i < k; ++i) bits.push_back((q.kb + q.mb - 1 - i) * q.z + tl);    // rows mb-1-k .. mb-1
+        for (int p : bits) {
+          const int tt = q.full_to_tx(p);
+          rd[tt] = uint8_t(tx[tt] ? 0 : nlev - 1);
+        }
+      }
+
       long raw = 0;
       {
         std::ofstream rf(vd + "/read.mem");

@@ -338,7 +338,7 @@ RBER ≈ 0.68%, against ≈ 0.71% for the ideal pipeline (≈ 0.65% at 180 MHz,
 Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or larger.** An
 XC7K70T holds the decoder (77% of its LUTs) but leaves little for the rest.
 The datapath is pipelined to at most 7 fabric levels between registers;
-the chain-fix control still reaches 20 (`rtl/README.md`, *Logic levels*).
+the chain-fix control reaches 14 (`rtl/README.md`, *Logic levels*).
 On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
 costs 17 more RAMB36 and about 6 k LUTs, and restores the margin.
 
@@ -581,7 +581,10 @@ schedule ROMs, the LUT, and one directory per frame. Default frames: BSC at
 RBER 0 (noiseless), 0.003, 0.006 and 0.0085 (fails after 30 iterations). With
 `--channel awgn` the frames are 3-bit soft reads at 0, 4.4, 4.2 and 4.0 dB. Use
 `--points` and `--frames-per-point` for other sets, and `--trace-iters N` to
-limit the memory-traffic dump. Generation takes about a second. The default
+limit the memory-traffic dump. `--plant-chain K` adds a run of K wrong
+staircase parity bits to every frame (the chain fix's target), and
+`--plant-kb-chain K` a column-kb bit held wrong by two K-bit runs ending on
+its rows (the chain fix's kb-candidate path). Generation takes about a second. The default
 set is about 47 MB, mostly the failing frame, so `vectors/` is git-ignored.
 
 Each frame contains:
@@ -641,5 +644,5 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
    overlapping the previous page's output, C2V records in block RAM through
    a narrow port. Yosys synthesis gives the resource counts
    (`syn/run_yosys.sh`, `syn/logic_levels.py`); the datapath is pipelined
-   to at most 7 fabric levels, early termination too. Next: the chain-fix
-   control paths (up to 20 levels), then Vivado for timing.
+   to at most 7 fabric levels, early termination too, and the chain fix to
+   14. Next: Vivado for timing.

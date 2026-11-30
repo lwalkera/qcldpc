@@ -249,6 +249,7 @@ int cmd_vectors(const Args& a) {
   vc.seed = uint64_t(a.num("vec-seed", 1));
   vc.trace_iters = int(a.num("trace-iters", 0));
   vc.plant_chain = int(a.num("plant-chain", 0));
+  vc.plant_kb_chain = int(a.num("plant-kb-chain", 0));
   vc.pipe = get_pipe(a, vc.dec.nh);
   const bool opt = a.str("sched", "opt") == "opt";
   if (!opt && a.str("sched", "opt") != "natural") throw std::runtime_error("--sched expects natural or opt");

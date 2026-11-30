@@ -25,7 +25,7 @@ tb/
   enc_tb.sv, run_enc.sh        clocked encoder testbench (Verilator --binary --timing)
   run_enc_regress.sh           lint + testbench across widths, FIFO depths, DEBUG, stall patterns
   dec_tb.sv, run_dec.sh        decoder testbench: core or top, event-by-event trace comparison
-  run_dec_regress.sh           lint + 4 vector sets x {core, top, top0, topsmall}, streamed
+  run_dec_regress.sh           lint + 5 vector sets x {core, top, top0, topsmall}, streamed
 ```
 
 The code-specific parts come from the model and are never hand-edited:
@@ -389,7 +389,7 @@ and the source idle).
 ./build/qcldpc vectors --points 0,0.003 --out vdec        # any vector set
 tb/run_dec.sh vdec [core|top|top0|topsmall] [-- +first=N +count=N +repeat=N
                    +in_gap=PCT +out_stall=PCT +serial=1]
-tb/run_dec_regress.sh build/qcldpc work_dir                # lint + 4 sets x 4 configurations
+tb/run_dec_regress.sh build/qcldpc work_dir                # lint + 5 sets x 4 configurations
 ```
 
 `dec_tb` streams the frames' `read.mem` in back to back, as a source would,
@@ -415,9 +415,13 @@ back to back; and through `topsmall` one frame at a time. The sets:
 * hard reads that converge;
 * a hard read that fails, where the chain fix gives up;
 * 3-bit soft reads at the comfortable point and at the waterfall edge;
-* planted parity chains, which the chain fix rescues with matching flips.
+* planted parity chains, which the chain fix rescues with matching flips;
+* a column-kb bit held wrong by two planted chains that end on its rows
+  (`--plant-kb-chain 6`): the chain fix succeeds only through a kb
+  candidate, so this set covers the working-set toggles (13 flips per frame,
+  the first in column kb).
 
-All 16 runs pass.
+All 20 runs pass (about 15 minutes).
 
 Not covered: a stream mixing hard and soft frames (each vector set has one
 read mode), and early termination switched off.
@@ -488,10 +492,15 @@ in their own group. Decoder at the defaults, 57 292 endpoint bits:
   flip-flops and about 25 clocks per check pass (a typical frame has 1–2).
   Precomputing the next layer during the current check was also tried: 122
   more flip-flops, still 11–12 levels for the first layer of a pass.
-* **Chain fix: up to 20** (working-set sort, flip generation). It runs only
-  after a failed decode; its scan, check-pass layer search and toggles were
-  rewritten as lowest-set-bit and one-hot logic, and its read-modify-write
-  of the APP word takes a clock more.
+* **Chain fix: up to 14.** It runs only after a failed decode, so its steps
+  take extra clocks freely: the scan, check-pass layer search and toggles use
+  lowest-set-bit and one-hot logic; candidate generation reads a row in one
+  clock and adds it in the next; a toggle forms the row, finds it and applies
+  it in three; flip generation loads each pair's bounds once; the APP
+  read-modify-write takes a clock more. The split cost 48 flip-flops (it was
+  20 levels before).
+* **Other control: up to 11** (write-engine group start, `ok_cnt`'s
+  popcount, the input FIFO's counter).
 * **Before pipelining** the APP write data had 16 levels and the chain fix
   37 (44 counting each CARRY4).
 

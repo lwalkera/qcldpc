@@ -547,9 +547,20 @@ module qcldpc_dec_core
   logic [NH-1:0]      scan;             // unsatisfied lanes of the swept group
   logic [WNH-1:0]     scan_t;           // lane taken from scan last cycle
   logic               scan_v;
-  logic               tog_ph;           // toggle: 0 = form the row, 1 = apply it
+  logic [1:0]         tog_ph;           // toggle: form the row, find it, apply
   logic [W_LAYER-1:0] tog_l;
   logic [W_SHIFT-1:0] tog_i;
+  logic               tog_hit;          // the row is in the working set, at tog_at
+  logic [WR5-1:0]     tog_at;
+  logic [W_LAYER-1:0] tog_ll;           // the set's last entry
+  logic [W_SHIFT-1:0] tog_li;
+  logic               cd_ph;            // candidates: 0 = read the row, 1 = add the candidate
+  logic               cd_ok;            // the row is one of kb's
+  logic [W_SHIFT-1:0] cd_new;           // the kb bit it implies
+  logic               fg_ld;            // flip generation: the pair's bounds are loaded
+  logic               fg_done;          // no pair left
+  logic [W_LAYER-1:0] fg_end;           // the pair's upper row
+  logic [W_SHIFT-1:0] fg_off;           // and its offset
   logic [W_COL-1:0]   fl_col [MAXFL];
   logic [W_SHIFT-1:0] fl_off [MAXFL];
   logic [APP_W-1:0]   fl_old [MAXFL];
@@ -1120,6 +1131,7 @@ module qcldpc_dec_core
             cd_u[0]    <= '0;
             ri         <= '0;
             rk         <= '0;
+            cd_ph      <= 1'b0;
             state      <= S_CF_CAND;
           end else begin
             logic [WR5-1:0] b;
@@ -1139,23 +1151,28 @@ module qcldpc_dec_core
           end
         end
         S_CF_CAND: begin   // candidates: none, then kb bits implied by each row in order
-          if (ri == n_un) begin
-            ci    <= '0;
-            state <= S_CF_BUILD;
-          end else begin
-            if (un_l[ri] == kb_layer(rk)) begin
-              logic [W_SHIFT-1:0] u;
-              logic               dup;
-              u   = un_i[ri] + kb_shift(rk);
+          if (!cd_ph) begin            // read the row
+            if (ri == n_un) begin
+              ci    <= '0;
+              state <= S_CF_BUILD;
+            end else begin
+              cd_ok  <= un_l[ri] == kb_layer(rk);
+              cd_new <= un_i[ri] + kb_shift(rk);
+              cd_ph  <= 1'b1;
+            end
+          end else begin               // add its kb bit unless already a candidate
+            if (cd_ok) begin
+              logic dup;
               dup = 1'b0;
               for (int c = 1; c < MAXCD; c++)
-                if (WR5'(c) < n_cd && cd_u[c] == u) dup = 1'b1;
+                if (WR5'(c) < n_cd && cd_u[c] == cd_new) dup = 1'b1;
               if (!dup) begin
                 cd_none[n_cd] <= 1'b0;
-                cd_u[n_cd]    <= u;
+                cd_u[n_cd]    <= cd_new;
                 n_cd          <= n_cd + WR5'(1);
               end
             end
+            cd_ph <= 1'b0;
             if (rk == 2'd2) begin
               rk <= '0;
               ri <= ri + WR5'(1);
@@ -1169,37 +1186,47 @@ module qcldpc_dec_core
           end
           n_wk <= n_un;
           rk   <= '0;
-          tog_ph <= 1'b0;
+          tog_ph <= 2'd0;
           state <= cd_none[ci] ? S_CF_PSORT : S_CF_TOG;
           si   <= '0;
           sj   <= WR5'(1);
           sb   <= '0;
         end
-        S_CF_TOG: begin    // toggle the rows of kb bit u, two clocks per row
-          if (!tog_ph) begin
-            tog_l  <= kb_layer(rk);
-            tog_i  <= cd_u[ci] - kb_shift(rk);
-            tog_ph <= 1'b1;
-          end else begin
-            logic [MAXW-1:0] hits;       // entries are distinct: at most one matches
-            logic [WR5-1:0]  at;
-            for (int r = 0; r < MAXW; r++)
-              hits[r] = WR5'(r) < n_wk && wk_l[r] == tog_l && wk_i[r] == tog_i;
-            at = '0;
-            for (int r = 0; r < MAXW; r++) if (hits[r]) at = at | WR5'(r);
-            if (hits != '0) begin        // remove: move the last entry into its place
-              wk_l[at] <= wk_l[n_wk - WR5'(1)];
-              wk_i[at] <= wk_i[n_wk - WR5'(1)];
-              n_wk     <= n_wk - WR5'(1);
-            end else begin
-              wk_l[n_wk] <= tog_l;
-              wk_i[n_wk] <= tog_i;
-              n_wk       <= n_wk + WR5'(1);
+        S_CF_TOG: begin    // toggle the rows of kb bit u, three clocks per row
+          case (tog_ph)
+            2'd0: begin                // form the row
+              tog_l  <= kb_layer(rk);
+              tog_i  <= cd_u[ci] - kb_shift(rk);
+              tog_ph <= 2'd1;
             end
-            tog_ph <= 1'b0;
-            if (rk == 2'd2) state <= S_CF_PSORT;
-            rk <= rk + 2'd1;
-          end
+            2'd1: begin                // find it (entries are distinct: at most one matches)
+              logic [MAXW-1:0] hits;
+              logic [WR5-1:0]  at;
+              for (int r = 0; r < MAXW; r++)
+                hits[r] = WR5'(r) < n_wk && wk_l[r] == tog_l && wk_i[r] == tog_i;
+              at = '0;
+              for (int r = 0; r < MAXW; r++) if (hits[r]) at = at | WR5'(r);
+              tog_hit <= hits != '0;
+              tog_at  <= at;
+              tog_ll  <= wk_l[n_wk - WR5'(1)];
+              tog_li  <= wk_i[n_wk - WR5'(1)];
+              tog_ph  <= 2'd2;
+            end
+            default: begin             // apply
+              if (tog_hit) begin       // remove: move the last entry into its place
+                wk_l[tog_at] <= tog_ll;
+                wk_i[tog_at] <= tog_li;
+                n_wk         <= n_wk - WR5'(1);
+              end else begin
+                wk_l[n_wk] <= tog_l;
+                wk_i[n_wk] <= tog_i;
+                n_wk       <= n_wk + WR5'(1);
+              end
+              tog_ph <= 2'd0;
+              if (rk == 2'd2) state <= S_CF_PSORT;
+              rk <= rk + 2'd1;
+            end
+          endcase
         end
         S_CF_PSORT: begin  // selection sort of the working set by (offset, layer)
           if (si + WR5'(1) >= n_wk) begin
@@ -1236,22 +1263,28 @@ module qcldpc_dec_core
               n_fl <= '0;
             end
             pm    <= '0;
-            fj    <= (W_LAYER+1)'(wk_l[0]) + 1'b1;
+            fg_ld <= 1'b0;
             state <= S_CF_FGEN;
           end
         end
         S_CF_FGEN: begin   // flips: chain bits kb+a+1 .. kb+b at offset t, pair by pair
-          if ({pm, 1'b0} >= {1'b0, n_wk}) begin
+          if (!fg_ld) begin            // load pair pm: rows a = wk_l[2pm], b = wk_l[2pm+1]
+            fg_done <= {pm, 1'b0} >= {1'b0, n_wk};
+            fg_end  <= wk_l[2*pm+1];
+            fg_off  <= wk_i[2*pm];
+            fj      <= (W_LAYER+1)'(wk_l[2*pm]) + 1'b1;
+            fg_ld   <= 1'b1;
+          end else if (fg_done) begin
             fi    <= '0;
             state <= S_CF_FRD;
-          end else if (fj <= (W_LAYER+1)'(wk_l[2*pm+1])) begin
+          end else if (fj <= (W_LAYER+1)'(fg_end)) begin
             fl_col[n_fl] <= W_COL'(KB) + W_COL'(fj);
-            fl_off[n_fl] <= wk_i[2*pm];
+            fl_off[n_fl] <= fg_off;
             n_fl         <= n_fl + WFL'(1);
             fj           <= fj + 1'b1;
           end else begin
-            pm <= pm + WR5'(1);
-            fj <= (W_LAYER+1)'(wk_l[2*(pm+WR5'(1))]) + 1'b1;
+            pm    <= pm + WR5'(1);
+            fg_ld <= 1'b0;
           end
         end
         S_CF_FRD: state <= S_CF_FCALC;   // read the word of flip fi
