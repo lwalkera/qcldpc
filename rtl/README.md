@@ -482,9 +482,13 @@ in their own group. Decoder at the defaults, 57 292 endpoint bits:
   flip-flops, saves about 180 LUTs and no clocks; it was 16–18 levels in one
   clock before. An extra clock per layer end would have cost 57 clocks per
   iteration.
-* **Check-pass states: 12** (`et_state`, `ck_layer`, the flag update). They
-  run only occasionally, so a clock more there costs almost nothing.
-* **Chain fix: up to 17** (working-set sort, flip generation). It runs only
+* **Check-pass states: at most 7.** Choosing the next layer to check takes
+  two clocks (register the candidate layers, then take the lowest), and the
+  check's parity result carries a registered nonzero flag. That cost no
+  flip-flops and about 25 clocks per check pass (a typical frame has 1–2).
+  Precomputing the next layer during the current check was also tried: 122
+  more flip-flops, still 11–12 levels for the first layer of a pass.
+* **Chain fix: up to 20** (working-set sort, flip generation). It runs only
   after a failed decode; its scan, check-pass layer search and toggles were
   rewritten as lowest-set-bit and one-hot logic, and its read-modify-write
   of the APP word takes a clock more.

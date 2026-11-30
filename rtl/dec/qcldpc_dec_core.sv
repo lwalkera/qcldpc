@@ -378,6 +378,7 @@ module qcldpc_dec_core
   logic               fin, fin_slot;
   logic [NH-1:0]      par_acc, sat_par;
   logic               sat_done;
+  logic               sat_nz;          // sat_par != 0, registered with it
 
   assign re_ready = !p_run || (p_e == p_deg - WE'(1));
   assign re_acc   = re_req && re_ready && !dec_stop;
@@ -521,13 +522,14 @@ module qcldpc_dec_core
                 (pf_state == PF_READY);   // its old record is prefetched
 
   // ================================================================ early-termination controller
-  typedef enum logic [3:0] {E_IDLE, E_CHK_SEL, E_CHK_GO, E_CHK_WAIT, E_CHK_DONE, E_ARM, E_FINISH} et_state_t;
+  typedef enum logic [3:0] {E_IDLE, E_CHK_SEL, E_CHK_SEL2, E_CHK_GO, E_CHK_WAIT, E_CHK_DONE, E_ARM, E_FINISH} et_state_t;
   et_state_t          et_state;
   wire                et_busy = et_state != E_IDLE;
   logic [W_LAYER-1:0] et_l;             // layer being processed
   logic [W_LAYER-1:0] ck_layer;
   logic [WG:0]        ck_k;
   logic               ck_bad;
+  logic [MB-1:0]      ck_cand;          // E_CHK_SEL: candidates, encoded in E_CHK_SEL2
 
   // ================================================================ chain-fix state
   logic [W_LAYER-1:0] un_l [MAXUNSAT + 1];  // unsatisfied rows (layer, row offset)
@@ -818,6 +820,7 @@ module qcldpc_dec_core
       end
       if (sfin) begin
         sat_par  <= par_acc;
+        sat_nz   <= |par_acc;
         sat_done <= 1'b1;
       end
 
@@ -948,11 +951,13 @@ module qcldpc_dec_core
             et_n <= et_n + WN'(1);
           end
         end
-        E_CHK_SEL: begin   // next unverified, not failed layer >= ck_layer
-          logic [MB-1:0] cand;
-          cand = ~ok & ~failed & ~((MB'(1) << ck_layer) - MB'(1));   // layers >= ck_layer
-          if (cand != '0) begin
-            ck_layer <= enc_mb(low_mb(cand));
+        E_CHK_SEL: begin   // candidates: unverified, not failed layers >= ck_layer
+          ck_cand  <= ~ok & ~failed & ~((MB'(1) << ck_layer) - MB'(1));
+          et_state <= E_CHK_SEL2;
+        end
+        E_CHK_SEL2: begin  // the lowest of them, if any
+          if (ck_cand != '0) begin
+            ck_layer <= enc_mb(low_mb(ck_cand));
             ck_bad   <= 1'b0;
             ck_k     <= '0;
             et_state <= E_CHK_GO;
@@ -964,7 +969,7 @@ module qcldpc_dec_core
         E_CHK_WAIT: if (sat_done) begin
           if (ck_k == (WG+1)'(G - 1)) begin
             tr_check_mask[ck_layer] <= 1'b1;
-            if (!ck_bad && !(|sat_par)) begin
+            if (!ck_bad && !sat_nz) begin
               tr_check_pass[ck_layer] <= 1'b1;
               ok[ck_layer]            <= 1'b1;
             end else begin
@@ -976,7 +981,7 @@ module qcldpc_dec_core
               et_state <= E_CHK_SEL;
             end
           end else begin
-            ck_bad   <= ck_bad | (|sat_par);
+            ck_bad   <= ck_bad | sat_nz;
             ck_k     <= ck_k + 1'b1;
             et_state <= E_CHK_GO;
           end
@@ -1057,7 +1062,7 @@ module qcldpc_dec_core
         S_CF_GO:   if (re_acc) state <= S_CF_WAIT;
         S_CF_WAIT: if (sat_done) begin
           if (cf_verify) begin
-            if (|sat_par) begin            // a row is unsatisfied: undo, next candidate
+            if (sat_nz) begin              // a row is unsatisfied: undo, next candidate
               fi    <= '0;
               state <= S_CF_URD;
             end else if (sweep_last) begin // every row satisfied: accept
