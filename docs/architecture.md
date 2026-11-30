@@ -400,15 +400,17 @@ memory) the decoder needs 77.5 RAMB36.
 | Part of the decoder | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
 |---|---|---|---|---|
 | 64 lanes (140 LUTs, 22 FFs each) | 8 960 | – | 1 408 | – |
-| core outside the lanes | 26 131 | 16 | 9 536 | 78.5 |
+| core outside the lanes | 22 730 | 16 | 9 537 | 78.5 |
 | top: registers, debug counters, page FIFOs | ≈ 1 110 | – | ≈ 1 030 | 10 |
-| **decoder** | **≈ 36 200** | **16** | **≈ 12 000** | **88.5** |
+| **decoder** | **≈ 32 800** | **16** | **≈ 12 000** | **88.5** |
 | encoder | 5 866 | 388 | 2 792 | 0 |
 
 * **Where the core's logic goes:** the two lane rotators are about 6.9 k LUTs
   (6 stages × 576 2:1 muxes each, mapped stage by stage). The C2V records in
   flight take 4 × 1 216 flip-flops (prefetch, current, two write slots) and
-  about 1.2 k LUTs of slot select. Loader, output pass, early termination and
+  about 1.2 k LUTs of slot select. Two-way selects are written as explicit
+  `?:`, shifts in whole units, and counters at their real width: written
+  generically, Yosys built shifters for them (3.4 k LUTs more). Loader, output pass, early termination and
   chain fix make up most of the rest.
 * **C2V records:** the 228 × 1 216 b record RAM goes through the
   time-multiplexed narrow port of section 4.2: 7 752 × 36 b, 8 RAMB36. A
@@ -416,8 +418,8 @@ memory) the decoder needs 77.5 RAMB36.
   and committed in 34 beats during its own write-back; every group lasts at
   least 38 clocks, so this costs no throughput (one 35-clock prefetch per
   frame). Full width, Yosys put it in 6.5 k LUTs of LUT-RAM.
-* **Against the parts:** about 36 k LUTs is 57% of an XC7A100T, 77% of an
-  XC7A75T and 88% of an XC7K70T. Yosys/ABC LUT counts usually exceed
+* **Against the parts:** about 33 k LUTs is 52% of an XC7A100T, 69% of an
+  XC7A75T and 80% of an XC7K70T. Yosys/ABC LUT counts usually exceed
   Vivado's, so these are upper estimates. The earlier hand estimate (12 k
   LUTs) left out the records in flight, the loader and output pass, and the
   control.
@@ -785,8 +787,14 @@ The contract has six parts:
   clocks per iteration, against the ideal 8 732, and spends 2 303 clocks per
   page on the combined output/load pass. Together they move the 400 Mbit/s
   limit at 200 MHz from RBER ≈ 0.71% to ≈ 0.69%. Yosys synthesis puts the
-  decoder at about 36 k LUTs and 88.5 RAMB36 (section 5.1): an XC7A100T
+  decoder at about 33 k LUTs and 88.5 RAMB36 (section 5.1): an XC7A100T
   leaves comfortable room, an XC7K70T or XC7A75T is tight.
+* **Pipelining for 200 MHz.** The RTL has up to about 16 fabric levels
+  (LUT and MUXF) between registers on the APP datapath: read rotator, lane
+  arithmetic, write rotator. At roughly 0.4–0.5 ns per level on Artix-7 -2
+  that closes near 100–120 MHz. Block-RAM output registers and registers
+  after each rotator and the lane arithmetic would bring it to about 4–6
+  levels; the schedule tolerates the extra latency (L ≤ 35).
 * **Real channel.** Asymmetric and retention/disturb error models, and soft-
   read threshold and LUT calibration. Current error rates assume BSC/AWGN
   (A3, A4).

@@ -430,9 +430,9 @@ no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
 | Module | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
 |---|---|---|---|---|
 | `qcldpc_dec_lane` (× 64) | 140 | – | 22 | – |
-| `qcldpc_dec_core` without the lanes | 26 131 | 16 | 9 536 | 78.5 |
+| `qcldpc_dec_core` without the lanes | 22 730 | 16 | 9 537 | 78.5 |
 | `qcldpc_dec_top` with FIFOs and counters | ≈ 1 110 | – | ≈ 1 030 | 10 |
-| **decoder** | **≈ 36 200** | **16** | **≈ 12 000** | **88.5** |
+| **decoder** | **≈ 32 800** | **16** | **≈ 12 000** | **88.5** |
 | encoder (`qcldpc_enc_top`) | 5 866 | 388 | 2 792 | 0 |
 
 * **Block RAM:** APP 40, C2V signs 18, Q buffer 9, C2V records 8, schedule
@@ -443,8 +443,35 @@ no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
 * **Before the narrow record port** the full-width record RAM went to 6.5 k
   LUTs of LUT-RAM (80.5 RAMB36 then).
 * **Coding style matters here.** Wide arrays are written with constant
-  indices (a loop over the possible index values with an enable) and the
-  rotators are written as fixed-distance stages. Written with variable
-  indices or a generic shift, the same logic synthesised to about 190 k LUTs
+  indices (a loop over the possible index values with an enable), two-way
+  selects as explicit `?:`, the rotators as fixed-distance stages, shifts in
+  whole units and counters at their real width. Written with variable
+  indices or generic shifts, the same logic synthesised to about 190 k LUTs
   in Yosys.
+
+### Logic levels
+
+`syn/logic_levels.py` reads a flattened Yosys netlist (`synth_xilinx
+-flatten`, `write_json`) and counts, for every register and block-RAM input
+bit, the fabric levels (LUT, MUXF7, MUXF8) on the deepest path into it.
+Carry chains are fast compared with fabric hops, so they don't count as
+levels; endpoints whose deepest path goes through a CARRY4 chain are counted
+in their own group. Decoder at the defaults, 45 895 endpoint bits:
+
+| Fabric levels | 0 | 1 | 2–4 | 5–7 | 8–10 | 11–15 | 16–17 | 18–24 | 30–37 |
+|---|---|---|---|---|---|---|---|---|---|
+| endpoints, no carry chain | 17 105 | 3 859 | 1 536 | 7 720 | 1 417 | 1 | – | 1 | – |
+| endpoints, with a carry chain | 901 | 1 900 | 150 | 292 | 2 770 | 2 776 | 4 566 | 645 | 256 |
+| cumulative | 39% | 52% | 55% | 73% | 82% | 88% | 98% | 99.4% | 100% |
+
+* **APP write data, 16 levels:** lane phase 2 (record decode, add,
+  saturate), the 6-stage write rotator and the write-data mux, into block
+  RAM. Q and sign writes reach 12: read rotator and Q subtract/saturate.
+* **Chain fix, up to 37:** the unsatisfied-row scan and working set. It runs
+  only after a failed decode, so it can be split over several clocks without
+  costing throughput.
+* **For 200 MHz** (about 0.4–0.5 ns per fabric level with routing on
+  Artix-7 -2, after a block-RAM read of about 2 ns) the datapath needs
+  pipelining: block-RAM output registers and registers after the rotators and
+  the lane arithmetic. That is the next RTL step.
 

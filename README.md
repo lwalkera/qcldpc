@@ -301,7 +301,7 @@ At 5/9/7, Nh = 32 needs 78.5 / 87.5 and Nh = 128 needs 104.5 / 113.5. At
 4/8/6 the figures are 77 / 86 and 97 / 106.
 
 **Logic (Yosys synthesis of the RTL, `syn/run_yosys.sh`):** the decoder
-(Nh = 64, 5/9/7) maps to about 36 k LUTs, 12 k flip-flops and 88.5 RAMB36,
+(Nh = 64, 5/9/7) maps to about 33 k LUTs, 12 k flip-flops and 88.5 RAMB36,
 with no DSPs; the 64 lanes are 9 k of those LUTs. The encoder is
 5.9 k LUTs and 2.8 k flip-flops. Yosys/ABC counts usually exceed Vivado's,
 so these are upper estimates; `rtl/README.md` has the breakdown. The earlier
@@ -310,10 +310,10 @@ output pass, and the chain-fix and early-termination control.
 
 | part | RAMB36 | LUTs | decoder (Nh = 64) uses: block RAM, hard / soft-page input FIFO (4/8/6) | LUTs |
 |---|---|---|---|---|
-| XC7A75T | 105 | 47 k | 83% / 92% (79% / 88%) | ≈ 77%: tight with the NAND and USB logic and the encoder |
-| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) | ≈ 57% |
-| XC7K70T | 135 | 41 k | 65% / 71% (61% / 68%) | ≈ 88%: little room for the rest |
-| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% | ≤ 36% |
+| XC7A75T | 105 | 47 k | 83% / 92% (79% / 88%) | ≈ 69%: tight with the NAND and USB logic and the encoder |
+| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) | ≈ 52% |
+| XC7K70T | 135 | 41 k | 65% / 71% (61% / 68%) | ≈ 80% |
+| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% | ≤ 32% |
 
 **Clock and lanes.** Block RAM isn't the limit. The datapath is short:
 subtract, saturate, 5-bit min compare, 4:1-mux rotator stages. 200 MHz is a
@@ -336,7 +336,9 @@ RBER ≈ 0.69%, against ≈ 0.71% for the ideal pipeline (≈ 0.66% at 180 MHz,
 ≈ 0.60% at 150 MHz).
 
 Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or larger.** An
-XC7K70T holds the decoder (88% of its LUTs) but leaves little for the rest.
+XC7K70T holds the decoder (80% of its LUTs) but leaves little for the rest.
+The RTL is not yet pipelined for 200 MHz: the APP datapath has about 16
+fabric levels between registers (`rtl/README.md`, *Logic levels*).
 On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
 costs 17 more RAMB36 and about 6 k LUTs, and restores the margin.
 
@@ -638,5 +640,6 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
    overlapped read/write pipeline, page buffers with the next page's load
    overlapping the previous page's output, C2V records in block RAM through
    a narrow port. Yosys synthesis gives the resource counts
-   (`syn/run_yosys.sh`). Next: trim the control logic, and Vivado for
+   (`syn/run_yosys.sh`, `syn/logic_levels.py`). Next: pipeline the
+   datapath for 200 MHz (about 16 fabric levels today), then Vivado for
    timing.

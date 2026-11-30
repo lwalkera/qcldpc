@@ -188,9 +188,10 @@ module qcldpc_dec_core
     return x;
   endfunction
   function automatic int popc(input logic [MB-1:0] v);
-    int n = 0;
-    for (int i = 0; i < MB; i++) n += int'(v[i]);
-    return n;
+    logic [$clog2(MB + 1)-1:0] n;      // narrow count: synthesis keeps the adders small
+    n = '0;
+    for (int i = 0; i < MB; i++) n = n + $bits(n)'(v[i]);
+    return int'(n);
   endfunction
   // column kb: rows 0, X_ROW, MB-1 with shifts P0_S_END, P0_S_MID, P0_S_END
   function automatic logic [W_LAYER-1:0] kb_layer(input logic [1:0] k);
@@ -258,8 +259,9 @@ module qcldpc_dec_core
   wire ld_wr = ld_en && asm_full[ab_wr] &&
                (!out_pend || ld_col >= $bits(ld_col)'(KB) || $bits(ld_col)'(out_cols) > ld_col);
 
-  if (CK % G != 0 || Z % CK != 0) begin : g_bad_ck
-    initial $fatal(1, "qcldpc_dec_core: CK must divide Z and be a multiple of G = Z / NH");
+  localparam int LDW = $clog2(DATA_W);
+  if (CK % G != 0 || Z % CK != 0 || CK % DATA_W != 0 || (1 << LDW) != DATA_W) begin : g_bad_ck
+    initial $fatal(1, "qcldpc_dec_core: CK must divide Z and be a multiple of G = Z / NH and of DATA_W (a power of two)");
   end
 
   // LUT, applied as a column is written. Word ld_a takes patterns
@@ -267,8 +269,8 @@ module qcldpc_dec_core
   logic [APP_W-1:0] ld_word [NH];
   logic [Z-1:0][2:0] ld_pats;          // the assembler being written
   logic [CPC-1:0]    ld_sh;
-  assign ld_pats = asm_pat[ab_wr];
-  assign ld_sh   = asm_sh[ab_wr];
+  assign ld_pats = ab_wr ? asm_pat[1] : asm_pat[0];   // explicit 2:1 selects (a variable index on a
+  assign ld_sh   = ab_wr ? asm_sh[1]  : asm_sh[0];    // packed array synthesises as a shifter)
   always_comb begin
     for (int b = 0; b < NH; b++) begin
       logic [2:0]       pat;
@@ -361,6 +363,7 @@ module qcldpc_dec_core
   logic [WRB-1:0]     pf_iss, pf_cap;  // beats issued / captured
   logic [WROW-1:0]    pf_row;
   logic               pf_rv;           // read data arrives this cycle
+  logic               pf_fi;           // the prefetched group is in iteration 0: its record is zero
   logic [REC_BW-1:0]  rec_q;           // block RAM output register
   logic               wc_busy;         // commit in progress
   logic [WRB-1:0]     wc_beat;
@@ -412,7 +415,7 @@ module qcldpc_dec_core
   wire  first_e2 = e2 == '0;
   assign lane_l = rot_banks_r(app_rdata, rot2);
 
-  wire [NH*REC_W-1:0] rec_wr_sel = rec_wr[wslot2];   // one slot select per word, then per-lane slices
+  wire [NH*REC_W-1:0] rec_wr_sel = wslot2 ? rec_wr[1] : rec_wr[0];   // one slot select, then per-lane slices
   for (genvar t = 0; t < NH; t++) begin : g_lane
     wire [APP_W:0] qe = q2[t*(APP_W+1) +: (APP_W+1)];
     logic unused_par;
@@ -420,7 +423,7 @@ module qcldpc_dec_core
       .clk,
       .rd_start(first_e2), .rd_en(in_rd2), .rd_e(IDX_W'(e2)),
       .rd_l($signed(lane_l[t*APP_W +: APP_W])),
-      .rd_rec(fi2 ? '0 : rec_cur[t*REC_W +: REC_W]),
+      .rd_rec(rec_cur[t*REC_W +: REC_W]),   // zero in iteration 0 (prefetch)
       .rd_sgn(fi2 ? 1'b0 : sgn2[t]),
       .rd_q(lane_q[t*APP_W +: APP_W]), .rd_hd(lane_hd[t]), .rd_snew(lane_snew[t]),
       .new_rec(rec_new[t*REC_W +: REC_W]), .row_par(unused_par),
@@ -584,7 +587,8 @@ module qcldpc_dec_core
       app_wdata = app_rdata;
       if (state == S_CF_FWR) v = (v == '0) ? '1 : APP_W'(-$signed(v));   // v -> -v, 0 -> -1
       else                   v = fl_old[fi];
-      app_wdata[APP_W * int'(fl_bank) +: APP_W] = v;
+      for (int b = 0; b < NH; b++)   // per-bank enable rather than a variable-offset insert
+        if (fl_bank == WNH'(b)) app_wdata[b*APP_W +: APP_W] = v;
     end
   end
 
@@ -608,7 +612,7 @@ module qcldpc_dec_core
   assign tr_app_addr  = waddr2;
   assign tr_app_data  = app_wdata;
   assign tr_rec_we    = w_start;
-  assign tr_rec_data  = rec_wr[w_head];
+  assign tr_rec_data  = w_head ? rec_wr[1] : rec_wr[0];
   assign tr_dec_end   = state == S_OUT_START;
   assign tr_post      = (state == S_CF_POST) && (fi < n_fl);
   assign tr_post_addr = fl_addr;
@@ -1198,11 +1202,12 @@ module qcldpc_dec_core
     end else begin
       pf_rv <= pf_iss_en;
       if (pf_rv) begin
-        rec_pf <= {rec_q, rec_pf[REC_PW-1:REC_BW]};
+        rec_pf <= {pf_fi ? REC_BW'(0) : rec_q, rec_pf[REC_PW-1:REC_BW]};
         pf_cap <= pf_cap + 1'b1;
       end
       case (pf_state)
         PF_EMPTY: if (pf_start) begin
+          pf_fi    <= rs_n < WN'(MB);
           pf_row   <= pf_row_now;
           pf_iss   <= WRB'(1);
           pf_cap   <= '0;
@@ -1265,7 +1270,7 @@ module qcldpc_dec_core
           c = c - chunk_bits;
         end
         if (accept) begin
-          g = g | (BUF_W'(s_tdata) << c);
+          g = g | (BUF_W'(s_tdata) << {c[WBUF-1:LDW], LDW'(0)});   // c is a multiple of DATA_W
           c = c + WBUF'(DATA_W);
         end
         gb     <= g;
