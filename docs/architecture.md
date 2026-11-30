@@ -280,11 +280,13 @@ All saturation is symmetric, ±(2^(b−1) − 1).
   every read sees the write that sequential layered decoding implies.
 * **In the RTL:** a read engine and a write engine are linked by two group
   slots. A slot is released 5 edges before its write group ends, so reads
-  stay in lockstep with writes and L is about 7. The write engine waits for
-  early termination at each layer boundary (3 clocks; longer for a check
-  pass). The lockstep makes the read side absorb that stall instead of
-  stretching L. Measured: about 9 030–9 120 clocks per iteration, 3–4% above
-  the ideal. A simulation-only monitor checks every phase-1 read against the
+  stay in lockstep with writes. The datapath is pipelined for 200 MHz: read
+  rotator, lane (R_old, Q, min tracking) and write rotator each end in a
+  register, and so does the APP write port, so L is about 11. The write
+  engine waits for early termination at each layer boundary (about 6 clocks;
+  longer for a check pass). The lockstep makes the read side absorb that
+  stall instead of stretching L. Measured: about 9 200–9 300 clocks per
+  iteration, 5–7% above the ideal. A simulation-only monitor checks every phase-1 read against the
   words with pending writes.
 * **Drain cost avoided:** draining after every layer would cost
   11 314 clocks per iteration, 30% more.
@@ -399,10 +401,10 @@ memory) the decoder needs 77.5 RAMB36.
 
 | Part of the decoder | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
 |---|---|---|---|---|
-| 64 lanes (140 LUTs, 22 FFs each) | 8 960 | – | 1 408 | – |
-| core outside the lanes | 22 730 | 16 | 9 537 | 78.5 |
+| 64 lanes (141 LUTs, 69 FFs each) | 9 024 | – | 4 416 | – |
+| core outside the lanes | 21 307 | 16 | 12 064 | 78.5 |
 | top: registers, debug counters, page FIFOs | ≈ 1 110 | – | ≈ 1 030 | 10 |
-| **decoder** | **≈ 32 800** | **16** | **≈ 12 000** | **88.5** |
+| **decoder** | **≈ 31 400** | **16** | **≈ 17 500** | **88.5** |
 | encoder | 5 866 | 388 | 2 792 | 0 |
 
 * **Where the core's logic goes:** the two lane rotators are about 6.9 k LUTs
@@ -418,8 +420,8 @@ memory) the decoder needs 77.5 RAMB36.
   and committed in 34 beats during its own write-back; every group lasts at
   least 38 clocks, so this costs no throughput (one 35-clock prefetch per
   frame). Full width, Yosys put it in 6.5 k LUTs of LUT-RAM.
-* **Against the parts:** about 33 k LUTs is 52% of an XC7A100T, 69% of an
-  XC7A75T and 80% of an XC7K70T. Yosys/ABC LUT counts usually exceed
+* **Against the parts:** about 31 k LUTs is 50% of an XC7A100T, 67% of an
+  XC7A75T and 77% of an XC7K70T. Yosys/ABC LUT counts usually exceed
   Vivado's, so these are upper estimates. The earlier hand estimate (12 k
   LUTs) left out the records in flight, the loader and output pass, and the
   control.
@@ -449,11 +451,11 @@ early-termination check passes. Two sources:
 | 180 MHz | 6.8 | ≈ 0.68% | ≈ 0.66% |
 | 200 MHz | 7.5 | ≈ 0.71% | ≈ 0.69% |
 
-**In the RTL** an iteration takes about 9 050 clocks rather than 8 732
+**In the RTL** an iteration takes about 9 200 clocks rather than 8 732
 (section 4.4), and each page spends 2 303 clocks outside decoding on the
 combined output/load pass (section 5.3). At 200 MHz that leaves a budget of
-about 7.0 iterations: 400 Mbit/s up to RBER ≈ 0.69% at 5/9/7, against ≈ 0.71%
-for the ideal pipeline. At 180 MHz it is ≈ 0.66%, at 150 MHz ≈ 0.60%.
+about 6.9 iterations: 400 Mbit/s up to RBER ≈ 0.68% at 5/9/7, against ≈ 0.71%
+for the ideal pipeline. At 180 MHz it is ≈ 0.65%, at 150 MHz ≈ 0.59%.
 
 The rare page that runs all 30 iterations takes about 4× the per-page budget,
 so the controller needs an input queue of a few pages. A soft re-read that
@@ -783,18 +785,18 @@ The contract has six parts:
   characterisation data. Section 6.6 shows how sensitive both are.
 * **RTL.** The encoder and decoder are implemented and verified bit-exact in
   Verilator (`rtl/README.md`): AXI4-Stream in and out, APB3 registers, debug
-  counters. The decoder runs the overlapped pipeline at about 9 030–9 120
-  clocks per iteration, against the ideal 8 732, and spends 2 303 clocks per
-  page on the combined output/load pass. Together they move the 400 Mbit/s
-  limit at 200 MHz from RBER ≈ 0.71% to ≈ 0.69%. Yosys synthesis puts the
-  decoder at about 33 k LUTs and 88.5 RAMB36 (section 5.1): an XC7A100T
+  counters. The decoder runs the pipelined, overlapped datapath at about
+  9 200 clocks per iteration, against the ideal 8 732, and spends 2 303
+  clocks per page on the combined output/load pass. Together they move the
+  400 Mbit/s limit at 200 MHz from RBER ≈ 0.71% to ≈ 0.68%. Yosys synthesis puts the
+  decoder at about 31 k LUTs and 88.5 RAMB36 (section 5.1): an XC7A100T
   leaves comfortable room, an XC7K70T or XC7A75T is tight.
-* **Pipelining for 200 MHz.** The RTL has up to about 16 fabric levels
-  (LUT and MUXF) between registers on the APP datapath: read rotator, lane
-  arithmetic, write rotator. At roughly 0.4–0.5 ns per level on Artix-7 -2
-  that closes near 100–120 MHz. Block-RAM output registers and registers
-  after each rotator and the lane arithmetic would bring it to about 4–6
-  levels; the schedule tolerates the extra latency (L ≤ 35).
+* **Timing.** The datapath has at most 7 fabric levels (LUT and MUXF)
+  between registers, which should suit 200 MHz on Artix-7 -2 (about 0.4–0.5 ns
+  per level with routing). Early-termination control still has paths of
+  16–18 levels and the chain fix up to 17; the chain fix runs only after a
+  failed decode and could be constrained as multicycle. Vivado is needed to
+  confirm.
 * **Real channel.** Asymmetric and retention/disturb error models, and soft-
   read threshold and LUT calibration. Current error rates assume BSC/AWGN
   (A3, A4).

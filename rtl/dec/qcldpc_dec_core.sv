@@ -164,9 +164,20 @@ module qcldpc_dec_core
   logic                app_re, app_we;
   logic [WA-1:0]       app_raddr, app_waddr;
   logic [NH*APP_W-1:0] app_rdata, app_wdata;
+  // The write port is registered: the source mux (loader, write engine, chain
+  // fix) ends at a register, and the write lands a clock later.
+  logic                app_we_r;
+  logic [WA-1:0]       app_waddr_r;
+  logic [NH*APP_W-1:0] app_wdata_r;
   always_ff @(posedge clk) begin
-    if (app_re) app_rdata <= app_mem[app_raddr];
-    if (app_we) app_mem[app_waddr] <= app_wdata;
+    if (!rst_n) app_we_r <= 1'b0;
+    else        app_we_r <= app_we;
+    app_waddr_r <= app_waddr;
+    app_wdata_r <= app_wdata;
+  end
+  always_ff @(posedge clk) begin
+    if (app_re)   app_rdata <= app_mem[app_raddr];
+    if (app_we_r) app_mem[app_waddr_r] <= app_wdata_r;
   end
 
   // ================================================================ helpers
@@ -193,6 +204,26 @@ module qcldpc_dec_core
     for (int i = 0; i < MB; i++) n = n + $bits(n)'(v[i]);
     return int'(n);
   endfunction
+  // Lowest set bit (carry chain) and one-hot to index (OR trees): short
+  // replacements for priority loops.
+  function automatic logic [NH-1:0] low_nh(input logic [NH-1:0] v);
+    return v & (~v + NH'(1));
+  endfunction
+  function automatic logic [WNH-1:0] enc_nh(input logic [NH-1:0] oh);
+    logic [WNH-1:0] r;
+    r = '0;
+    for (int i = 0; i < NH; i++) if (oh[i]) r = r | WNH'(i);
+    return r;
+  endfunction
+  function automatic logic [MB-1:0] low_mb(input logic [MB-1:0] v);
+    return v & (~v + MB'(1));
+  endfunction
+  function automatic logic [W_LAYER-1:0] enc_mb(input logic [MB-1:0] oh);
+    logic [W_LAYER-1:0] r;
+    r = '0;
+    for (int i = 0; i < MB; i++) if (oh[i]) r = r | W_LAYER'(i);
+    return r;
+  endfunction
   // column kb: rows 0, X_ROW, MB-1 with shifts P0_S_END, P0_S_MID, P0_S_END
   function automatic logic [W_LAYER-1:0] kb_layer(input logic [1:0] k);
     return (k == 2'd0) ? '0 : ((k == 2'd1) ? W_LAYER'(X_ROW) : W_LAYER'(MB - 1));
@@ -205,7 +236,8 @@ module qcldpc_dec_core
   typedef enum logic [5:0] {
     S_IDLE, S_INIT, S_RUN, S_DEC_END,
     S_CF_GO, S_CF_WAIT, S_CF_SCAN, S_CF_SORT, S_CF_CAND, S_CF_BUILD, S_CF_TOG, S_CF_PSORT,
-    S_CF_PCHK, S_CF_FGEN, S_CF_FRD, S_CF_FWR, S_CF_URD, S_CF_UWR, S_CF_NEXTC, S_CF_POST,
+    S_CF_PCHK, S_CF_FGEN, S_CF_FRD, S_CF_FCALC, S_CF_FWR, S_CF_FGAP, S_CF_URD, S_CF_UCALC, S_CF_UWR,
+    S_CF_UGAP, S_CF_NEXTC, S_CF_POST,
     S_OUT_START, S_OUT
   } state_t;
   state_t state;
@@ -290,6 +322,7 @@ module qcldpc_dec_core
   logic [15:0]        layers_done, checks;
   logic [MB-1:0]      ok, failed, clr_mask;
   logic               armed, wok, converged, rescued;
+  logic [$clog2(MB+1)-1:0] ok_cnt;      // popcount of ok, a clock behind (ok is stable between layer ends)
   logic               dec_stop;         // converged by ET: stop reading, flush read-ahead
   logic [WN-1:0]      et_n;             // layers fully processed by early termination
   logic [W_LAYER-1:0] sw_layer;         // check / sweep layer (chain fix)
@@ -329,9 +362,20 @@ module qcldpc_dec_core
   logic [WNH-1:0]     rot2;
   logic [WSA-1:0]     saddr2;
   logic [NH-1:0]      sgn2;
+  // stage 3: rotated APP word registered; lanes (phase 1), Q / sign writes
+  logic               v3, last3, slot3;
+  mode_t              mode3;
+  logic [WE-1:0]      e3;
+  logic [WSA-1:0]     saddr3;
+  logic [NH*APP_W-1:0] lane_l3;
+  // stage 4: lanes' Q registered (min tracking); Q / sign writes
+  logic               v4, last4, slot4;
+  mode_t              mode4;
+  logic [WE-1:0]      e4;
+  logic [WSA-1:0]     saddr4;
+  logic               sfin;            // a read-only (SAT) job's last parity is in
   // group finish (cycle after the last stage-2 edge)
   logic               fin, fin_slot;
-  mode_t              fin_mode;
   logic [NH-1:0]      par_acc, sat_par;
   logic               sat_done;
 
@@ -381,12 +425,20 @@ module qcldpc_dec_core
   logic [WE-1:0]      we1;
   logic [WG-1:0]      wg1;
   logic [W_SCHED-1:0] wsd1;
-  logic               wv2, wlast2, wslot2, wlg2;
+  logic               wv2, wlast2, wlg2;
   logic [WE-1:0]      we2;
   logic [WNH-1:0]     wrot2;
   logic [WA-1:0]      waddr2;
   logic [NH*(APP_W+1)-1:0] q2;
   logic [MB-1:0]      cmask2;
+  // write stage 3: lane outputs registered; stage 4: rotated word registered, APP write
+  logic               wv3, wlast3, wlg3, wv4;
+  logic [WE-1:0]      we3;
+  logic [WNH-1:0]     wrot3;
+  logic [WA-1:0]      waddr3, waddr4;
+  logic [MB-1:0]      cmask3;
+  logic [NH*APP_W-1:0] lane_a3, app_wd4;
+  logic [NH-1:0]      lane_flip3, lane_neg3;
   logic [NH-1:0]      wpar;
   logic               wfin, wfin_last;
   wire                et_go = wfin && wfin_last;   // a layer's writes are complete: run early termination
@@ -410,25 +462,34 @@ module qcldpc_dec_core
   logic [NH*REC_W-1:0] rec_new;
   logic [NH*APP_W-1:0] lane_l, lane_q, lane_a;
   logic [NH-1:0]       lane_hd, lane_snew, lane_flip, lane_neg;
-  wire  in_rd2  = v2 && mode2 == M_RD;
-  wire  in_sat2 = v2 && mode2 == M_SAT;
+  // Read edges: stage 2 feeds the lanes' R_old stage (record, sign), stage 3
+  // their Q stage (rotated APP word), stage 4 is min tracking and the Q / sign
+  // writes. Write edges: write stage 1 feeds the new-message stage (record),
+  // write stage 2 the add (Q).
+  wire  in_rd2   = v2 && mode2 == M_RD;
   wire  first_e2 = e2 == '0;
-  assign lane_l = rot_banks_r(app_rdata, rot2);
+  wire  in_sat3  = v3 && mode3 == M_SAT;
+  wire  first_e3 = e3 == '0;
+  wire  in_rd4   = v4 && mode4 == M_RD;
+  assign lane_l = rot_banks_r(app_rdata, rot2);   // registered into lane_l3
+  wire [NH-1:0] hd3;                              // read-time hard decisions, for check passes
+  for (genvar t = 0; t < NH; t++) begin : g_hd3
+    assign hd3[t] = lane_l3[t*APP_W + APP_W - 1];
+  end
 
-  wire [NH*REC_W-1:0] rec_wr_sel = wslot2 ? rec_wr[1] : rec_wr[0];   // one slot select, then per-lane slices
+  wire [NH*REC_W-1:0] rec_wr_sel = wslot1 ? rec_wr[1] : rec_wr[0];   // one slot select, then per-lane slices
   for (genvar t = 0; t < NH; t++) begin : g_lane
     wire [APP_W:0] qe = q2[t*(APP_W+1) +: (APP_W+1)];
-    logic unused_par;
     qcldpc_dec_lane #(.APP_W(APP_W), .MAG_W(MAG_W), .IDX_W(IDX_W), .NORM_NUM(NORM_NUM), .NORM_SHIFT(NORM_SHIFT)) u_lane (
       .clk,
-      .rd_start(first_e2), .rd_en(in_rd2), .rd_e(IDX_W'(e2)),
-      .rd_l($signed(lane_l[t*APP_W +: APP_W])),
-      .rd_rec(rec_cur[t*REC_W +: REC_W]),   // zero in iteration 0 (prefetch)
-      .rd_sgn(fi2 ? 1'b0 : sgn2[t]),
+      .pa_en(in_rd2), .pa_start(first_e2), .pa_e(IDX_W'(e2)),
+      .pa_rec(rec_cur[t*REC_W +: REC_W]),   // zero in iteration 0 (prefetch)
+      .pa_sgn(fi2 ? 1'b0 : sgn2[t]),
+      .pb_l($signed(lane_l3[t*APP_W +: APP_W])),
       .rd_q(lane_q[t*APP_W +: APP_W]), .rd_hd(lane_hd[t]), .rd_snew(lane_snew[t]),
-      .new_rec(rec_new[t*REC_W +: REC_W]), .row_par(unused_par),
-      .wr_en(wv2), .wr_e(IDX_W'(we2)), .wr_rec(rec_wr_sel[t*REC_W +: REC_W]),
-      .wr_q($signed(qe[APP_W-1:0])), .wr_hd(qe[APP_W]),
+      .new_rec(rec_new[t*REC_W +: REC_W]),
+      .wa_en(wv1), .wa_e(IDX_W'(we1)), .wa_rec(rec_wr_sel[t*REC_W +: REC_W]),
+      .wb_q($signed(qe[APP_W-1:0])), .wb_hd(qe[APP_W]),
       .wr_a(lane_a[t*APP_W +: APP_W]), .wr_flip(lane_flip[t])
     );
     assign lane_neg[t] = lane_a[t*APP_W + APP_W - 1];
@@ -471,6 +532,11 @@ module qcldpc_dec_core
   logic [WR5-1:0]     ri;               // candidate generation: row
   logic [1:0]         rk;               // candidate generation / toggles: kb edge
   logic [NH-1:0]      scan;             // unsatisfied lanes of the swept group
+  logic [WNH-1:0]     scan_t;           // lane taken from scan last cycle
+  logic               scan_v;
+  logic               tog_ph;           // toggle: 0 = form the row, 1 = apply it
+  logic [W_LAYER-1:0] tog_l;
+  logic [W_SHIFT-1:0] tog_i;
   logic [W_COL-1:0]   fl_col [MAXFL];
   logic [W_SHIFT-1:0] fl_off [MAXFL];
   logic [APP_W-1:0]   fl_old [MAXFL];
@@ -478,6 +544,7 @@ module qcldpc_dec_core
   logic [WR5-1:0]     pm;               // flip generation: pair
   logic [W_LAYER:0]   fj;               // flip generation: chain position
   logic               cf_verify;        // sweep: verify (stop at first unsat) vs collect
+  logic [APP_W-1:0]   cf_v;             // value a chain-fix write puts into its bank
 
   wire [W_SHIFT-1:0] fl_lo = fl_off[fi] & W_SHIFT'(G - 1);
   wire [WA-1:0]  fl_addr = WA'(fl_col[fi]) * WA'(G) + WA'(fl_lo);
@@ -570,25 +637,21 @@ module qcldpc_dec_core
 
   // APP write port
   always_comb begin
-    logic [APP_W-1:0] v;
     app_we    = 1'b0;
-    app_waddr = waddr2;
-    app_wdata = rot_banks_l(lane_a, wrot2);
-    v         = app_rdata[APP_W * int'(fl_bank) +: APP_W];
+    app_waddr = waddr4;
+    app_wdata = app_wd4;
     if (ld_wr) begin
       app_we    = 1'b1;
       app_waddr = WA'(ld_col) * WA'(G) + WA'(ld_a);
       for (int b = 0; b < NH; b++) app_wdata[b*APP_W +: APP_W] = ld_word[b];
-    end else if (wv2) begin
+    end else if (wv4) begin
       app_we = 1'b1;
     end else if (state == S_CF_FWR || state == S_CF_UWR) begin
       app_we    = 1'b1;
       app_waddr = fl_addr;
-      app_wdata = app_rdata;
-      if (state == S_CF_FWR) v = (v == '0) ? '1 : APP_W'(-$signed(v));   // v -> -v, 0 -> -1
-      else                   v = fl_old[fi];
-      for (int b = 0; b < NH; b++)   // per-bank enable rather than a variable-offset insert
-        if (fl_bank == WNH'(b)) app_wdata[b*APP_W +: APP_W] = v;
+      app_wdata = app_rdata;           // the word read in S_CF_FRD / S_CF_URD
+      for (int b = 0; b < NH; b++)     // per-bank enable rather than a variable-offset insert
+        if (fl_bank == WNH'(b)) app_wdata[b*APP_W +: APP_W] = cf_v;
     end
   end
 
@@ -608,8 +671,8 @@ module qcldpc_dec_core
   end
 
   // trace taps
-  assign tr_app_we    = wv2;
-  assign tr_app_addr  = waddr2;
+  assign tr_app_we    = wv4;
+  assign tr_app_addr  = waddr4;
   assign tr_app_data  = app_wdata;
   assign tr_rec_we    = w_start;
   assign tr_rec_data  = w_head ? rec_wr[1] : rec_wr[0];
@@ -628,10 +691,15 @@ module qcldpc_dec_core
       p_run    <= 1'b0;
       v1       <= 1'b0;
       v2       <= 1'b0;
+      v3       <= 1'b0;
+      v4       <= 1'b0;
       fin      <= 1'b0;
+      sfin     <= 1'b0;
       w_run    <= 1'b0;
       wv1      <= 1'b0;
       wv2      <= 1'b0;
+      wv3      <= 1'b0;
+      wv4      <= 1'b0;
       wfin     <= 1'b0;
       w_head   <= 1'b0;
       rs_n     <= '0;
@@ -703,25 +771,43 @@ module qcldpc_dec_core
         mode2  <= mode1;
         last2  <= last1;
       end
-      // stage 2
-      if (in_rd2) begin
-        sgn_mem[saddr2]                  <= lane_snew;
-        q_mem[int'(slot2) * MAX_DEG + int'(e2)] <= q_word;
+      // stage 2: rotate the APP word into a register
+      v3 <= v2;
+      if (v2) begin
+        lane_l3 <= lane_l;
+        e3      <= e2;
+        saddr3  <= saddr2;
+        slot3   <= slot2;
+        mode3   <= mode2;
+        last3   <= last2;
       end
-      if (in_sat2) par_acc <= (first_e2 ? '0 : par_acc) ^ lane_hd;
-      fin      <= v2 && last2;
-      fin_slot <= slot2;
-      fin_mode <= mode2;
+      // stage 3: lanes compute Q; check passes take the row parity of the signs
+      if (in_sat3) par_acc <= (first_e3 ? '0 : par_acc) ^ hd3;
+      sfin <= in_sat3 && last3;
+      v4   <= v3;
+      if (v3) begin
+        e4     <= e3;
+        saddr4 <= saddr3;
+        slot4  <= slot3;
+        mode4  <= mode3;
+        last4  <= last3;
+      end
+      // stage 4: lanes track the minima; Q and the new signs are written
+      if (in_rd4) begin
+        sgn_mem[saddr4]                  <= lane_snew;
+        q_mem[int'(slot4) * MAX_DEG + int'(e4)] <= q_word;
+      end
+      fin      <= in_rd4 && last4;
+      fin_slot <= slot4;
       // group finished
       if (fin) begin
-        if (fin_mode == M_RD) begin
-          for (int k = 0; k < 2; k++)
-            if (fin_slot == 1'(k)) rec_wr[k] <= rec_new;
-          slot_ready[fin_slot] <= 1'b1;
-        end else begin
-          sat_par  <= par_acc;
-          sat_done <= 1'b1;
-        end
+        for (int k = 0; k < 2; k++)
+          if (fin_slot == 1'(k)) rec_wr[k] <= rec_new;
+        slot_ready[fin_slot] <= 1'b1;
+      end
+      if (sfin) begin
+        sat_par  <= par_acc;
+        sat_done <= 1'b1;
       end
 
       // ---------------------------------------------------- read scheduler
@@ -779,16 +865,34 @@ module qcldpc_dec_core
         waddr2 <= waddr1;
         q2     <= q_mem[int'(wslot1) * MAX_DEG + int'(we1)];
         cmask2 <= cmask_rom[wcol1];
-        wslot2 <= wslot1;
         wlast2 <= wlast1;
         wlg2   <= wlg1;
       end
+      // write stage 2 -> 3: register the lane outputs
+      wv3 <= wv2;
       if (wv2) begin
-        wpar <= ((we2 == '0) ? '0 : wpar) ^ lane_neg;
-        if (|lane_flip) clr_mask <= clr_mask | cmask2;   // never with a layer's first w_start
+        lane_a3    <= lane_a;
+        lane_flip3 <= lane_flip;
+        lane_neg3  <= lane_neg;
+        we3        <= we2;
+        wrot3      <= wrot2;
+        waddr3     <= waddr2;
+        cmask3     <= cmask2;
+        wlast3     <= wlast2;
+        wlg3       <= wlg2;
       end
-      wfin      <= wv2 && wlast2;
-      wfin_last <= wlg2;
+      // write stage 3: early-termination bookkeeping; rotate into stage 4
+      if (wv3) begin
+        wpar <= ((we3 == '0) ? '0 : wpar) ^ lane_neg3;
+        if (|lane_flip3) clr_mask <= clr_mask | cmask3;   // never with a layer's first w_start
+      end
+      wv4 <= wv3;
+      if (wv3) begin
+        app_wd4 <= rot_banks_l(lane_a3, wrot3);
+        waddr4  <= waddr3;
+      end
+      wfin      <= wv3 && wlast3;
+      wfin_last <= wlg3;
       if (wfin) begin
         if (|wpar) wok <= 1'b0;
       end
@@ -821,22 +925,17 @@ module qcldpc_dec_core
             ck_layer      <= '0;
             et_state      <= E_CHK_SEL;
           end else begin
-            if (clr_mask == '0 && (MB - popc(ok_n)) <= int'(cfg_et_k)) armed <= 1'b1;
+            // clr_mask == 0 leaves ok_n = ok with bit et_l set to wok_f
+            if (clr_mask == '0 &&
+                (MB - (int'(ok_cnt) - int'(ok[et_l]) + int'(wok_f))) <= int'(cfg_et_k)) armed <= 1'b1;
             et_n <= et_n + WN'(1);
           end
         end
         E_CHK_SEL: begin   // next unverified, not failed layer >= ck_layer
-          logic               found;
-          logic [W_LAYER-1:0] x;
-          found = 1'b0;
-          x     = '0;
-          for (int i = MB - 1; i >= 0; i--)
-            if (i >= int'(ck_layer) && !ok[i] && !failed[i]) begin
-              found = 1'b1;
-              x     = W_LAYER'(i);
-            end
-          if (found) begin
-            ck_layer <= x;
+          logic [MB-1:0] cand;
+          cand = ~ok & ~failed & ~((MB'(1) << ck_layer) - MB'(1));   // layers >= ck_layer
+          if (cand != '0) begin
+            ck_layer <= enc_mb(low_mb(cand));
             ck_bad   <= 1'b0;
             ck_k     <= '0;
             et_state <= E_CHK_GO;
@@ -884,7 +983,7 @@ module qcldpc_dec_core
           end
         end
         E_ARM: begin
-          if (clr_mask == '0 && (MB - popc(ok)) <= int'(cfg_et_k)) armed <= 1'b1;
+          if (clr_mask == '0 && (MB - int'(ok_cnt)) <= int'(cfg_et_k)) armed <= 1'b1;
           et_state <= E_FINISH;
         end
         E_FINISH: begin
@@ -899,7 +998,10 @@ module qcldpc_dec_core
         p_run <= 1'b0;
         v1    <= 1'b0;
         v2    <= 1'b0;
+        v3    <= 1'b0;
+        v4    <= 1'b0;
         fin   <= 1'b0;
+        sfin  <= 1'b0;
         rs_on <= 1'b0;
         for (int s = 0; s < 2; s++) begin
           slot_busy[s]  <= 1'b0;
@@ -910,8 +1012,8 @@ module qcldpc_dec_core
 
   end
 
-  wire dec_done = (dec_stop || (et_n == limit_layers && !et_busy)) && !p_run && !v1 && !v2 && !fin &&
-                  !w_run && !wv1 && !wv2 && !wfin;
+  wire dec_done = (dec_stop || (et_n == limit_layers && !et_busy)) && !p_run && !v1 && !v2 && !v3 && !v4 && !fin && !sfin &&
+                  !w_run && !wv1 && !wv2 && !wv3 && !wv4 && !wfin;
 
   // ================================================================ sequential: frame FSM
   always_ff @(posedge clk) begin
@@ -952,14 +1054,28 @@ module qcldpc_dec_core
               state <= S_CF_GO;
             end
           end else begin
-            scan  <= sat_par;
-            state <= S_CF_SCAN;
+            scan   <= sat_par;
+            scan_v <= 1'b0;
+            state  <= S_CF_SCAN;
           end
         end
         S_CF_SCAN: begin   // record the group's unsatisfied rows, lowest lane first
-          if (scan == '0) begin
+          // one clock takes the lowest set lane out of scan, the next records it
+          if (scan_v) begin
+            if (n_un == WR5'(MAXUNSAT)) state <= S_OUT_START;   // more than 16: give up
+            else begin
+              un_l[n_un] <= sw_layer;
+              un_i[n_un] <= W_SHIFT'(int'(grp_k) + G * int'(scan_t));
+              n_un       <= n_un + 1'b1;
+            end
+          end
+          scan_v <= scan != '0;
+          if (scan != '0) begin
+            scan_t <= enc_nh(low_nh(scan));
+            scan   <= scan & ~low_nh(scan);
+          end else if (!scan_v || n_un != WR5'(MAXUNSAT)) begin
             if (sweep_last) begin
-              if (n_un == '0) state <= S_OUT_START;    // nothing to fix
+              if (n_un + WR5'(scan_v) == '0) state <= S_OUT_START;    // nothing to fix
               else begin
                 si    <= '0;
                 sj    <= WR5'(1);
@@ -972,17 +1088,6 @@ module qcldpc_dec_core
                 sw_layer <= sw_layer + 1'b1;
               end else grp_k <= grp_k + 1'b1;
               state <= S_CF_GO;
-            end
-          end else begin
-            logic [WNH-1:0] t;
-            t = '0;
-            for (int b = NH - 1; b >= 0; b--) if (scan[b]) t = WNH'(b);
-            scan[t] <= 1'b0;
-            if (n_un == WR5'(MAXUNSAT)) state <= S_OUT_START;   // more than 16: give up
-            else begin
-              un_l[n_un] <= sw_layer;
-              un_i[n_un] <= W_SHIFT'(int'(grp_k) + G * int'(t));
-              n_un       <= n_un + 1'b1;
             end
           end
         end
@@ -1042,36 +1147,37 @@ module qcldpc_dec_core
           end
           n_wk <= n_un;
           rk   <= '0;
+          tog_ph <= 1'b0;
           state <= cd_none[ci] ? S_CF_PSORT : S_CF_TOG;
           si   <= '0;
           sj   <= WR5'(1);
           sb   <= '0;
         end
-        S_CF_TOG: begin    // toggle the rows of kb bit u
-          logic [W_LAYER-1:0] tl;
-          logic [W_SHIFT-1:0] ti;
-          logic               hit;
-          logic [WR5-1:0]     at;
-          tl  = kb_layer(rk);
-          ti  = cd_u[ci] - kb_shift(rk);
-          hit = 1'b0;
-          at  = '0;
-          for (int r = MAXW - 1; r >= 0; r--)
-            if (WR5'(r) < n_wk && wk_l[r] == tl && wk_i[r] == ti) begin
-              hit = 1'b1;
-              at  = WR5'(r);
-            end
-          if (hit) begin               // remove: move the last entry into its place
-            wk_l[at] <= wk_l[n_wk - WR5'(1)];
-            wk_i[at] <= wk_i[n_wk - WR5'(1)];
-            n_wk     <= n_wk - WR5'(1);
+        S_CF_TOG: begin    // toggle the rows of kb bit u, two clocks per row
+          if (!tog_ph) begin
+            tog_l  <= kb_layer(rk);
+            tog_i  <= cd_u[ci] - kb_shift(rk);
+            tog_ph <= 1'b1;
           end else begin
-            wk_l[n_wk] <= tl;
-            wk_i[n_wk] <= ti;
-            n_wk       <= n_wk + WR5'(1);
+            logic [MAXW-1:0] hits;       // entries are distinct: at most one matches
+            logic [WR5-1:0]  at;
+            for (int r = 0; r < MAXW; r++)
+              hits[r] = WR5'(r) < n_wk && wk_l[r] == tog_l && wk_i[r] == tog_i;
+            at = '0;
+            for (int r = 0; r < MAXW; r++) if (hits[r]) at = at | WR5'(r);
+            if (hits != '0) begin        // remove: move the last entry into its place
+              wk_l[at] <= wk_l[n_wk - WR5'(1)];
+              wk_i[at] <= wk_i[n_wk - WR5'(1)];
+              n_wk     <= n_wk - WR5'(1);
+            end else begin
+              wk_l[n_wk] <= tog_l;
+              wk_i[n_wk] <= tog_i;
+              n_wk       <= n_wk + WR5'(1);
+            end
+            tog_ph <= 1'b0;
+            if (rk == 2'd2) state <= S_CF_PSORT;
+            rk <= rk + 2'd1;
           end
-          if (rk == 2'd2) state <= S_CF_PSORT;
-          rk <= rk + 2'd1;
         end
         S_CF_PSORT: begin  // selection sort of the working set by (offset, layer)
           if (si + WR5'(1) >= n_wk) begin
@@ -1126,9 +1232,15 @@ module qcldpc_dec_core
             fj <= (W_LAYER+1)'(wk_l[2*(pm+WR5'(1))]) + 1'b1;
           end
         end
-        S_CF_FRD: state <= S_CF_FWR;   // read the word of flip fi
-        S_CF_FWR: begin                // save the old value, write the flipped one
-          fl_old[fi] <= app_rdata[APP_W * int'(fl_bank) +: APP_W];
+        S_CF_FRD: state <= S_CF_FCALC;   // read the word of flip fi
+        S_CF_FCALC: begin                // save the old value, form the flipped one
+          logic [APP_W-1:0] v;
+          v          = app_rdata[APP_W * int'(fl_bank) +: APP_W];
+          fl_old[fi] <= v;
+          cf_v       <= (v == '0) ? '1 : APP_W'(-$signed(v));   // v -> -v, 0 -> -1
+          state      <= S_CF_FWR;
+        end
+        S_CF_FWR: begin                  // write the word with the flipped value
           if (fi + WFL'(1) == n_fl) begin
             sw_layer  <= '0;
             grp_k     <= '0;
@@ -1136,17 +1248,23 @@ module qcldpc_dec_core
             state     <= S_CF_GO;
           end else begin
             fi    <= fi + WFL'(1);
-            state <= S_CF_FRD;
+            state <= S_CF_FGAP;
           end
         end
-        S_CF_URD: state <= S_CF_UWR;
+        S_CF_FGAP: state <= S_CF_FRD;  // the registered write lands before the next read
+        S_CF_URD: state <= S_CF_UCALC;
+        S_CF_UCALC: begin
+          cf_v  <= fl_old[fi];
+          state <= S_CF_UWR;
+        end
         S_CF_UWR: begin                // restore the old value
           if (fi + WFL'(1) == n_fl) state <= S_CF_NEXTC;
           else begin
             fi    <= fi + WFL'(1);
-            state <= S_CF_URD;
+            state <= S_CF_UGAP;
           end
         end
+        S_CF_UGAP: state <= S_CF_URD;
         S_CF_NEXTC: begin
           if (ci + WR5'(1) == n_cd) state <= S_OUT_START;     // no candidate worked
           else begin
@@ -1170,6 +1288,8 @@ module qcldpc_dec_core
     end
   end
 
+  always_ff @(posedge clk) ok_cnt <= $bits(ok_cnt)'(popc(ok));
+
   // ================================================================ record prefetch and commit
   // Prefetch: from EMPTY, read the next RS group's record (REC_BEATS beats,
   // shifted into rec_pf); READY gates that group's acceptance; on its first
@@ -1177,7 +1297,11 @@ module qcldpc_dec_core
   // starts. Commit: from the first write-back edge of a group, its new record
   // (rec_wr_sel, the slot the write engine is on) is written beat by beat.
   wire [WG-1:0]       pf_tg     = gstart_rom[rs_l] + WG'(rs_k);
-  wire                pf_start  = (pf_state == PF_EMPTY) && rs_on && !dec_stop;
+  // the group whose record is taken reaches the lanes (stage 2) a clock after
+  // its first edge is in stage 1: copy then, and start the next fill at once
+  // (its first beat lands a clock later, after the copy)
+  wire                pf_copy   = (pf_state == PF_TAKEN) && v1 && e1 == '0 && mode1 == M_RD;
+  wire                pf_start  = (pf_state == PF_EMPTY || pf_copy) && rs_on && !dec_stop;
   wire                pf_iss_en = pf_start || (pf_state == PF_FILL && pf_iss != WRB'(REC_BEATS));
   wire [WROW-1:0]     pf_row_now = pf_start ? WROW'(int'(rs_l) * G + int'(pf_tg)) : pf_row;
   localparam int WRA = $clog2(MB * G * REC_BEATS);
@@ -1218,18 +1342,25 @@ module qcldpc_dec_core
           if (pf_rv && pf_cap == WRB'(REC_BEATS - 1)) pf_state <= PF_READY;
         end
         PF_READY: if (rs_acc) pf_state <= PF_TAKEN;
-        PF_TAKEN: if (v1 && e1 == '0 && mode1 == M_RD) begin
+        PF_TAKEN: if (pf_copy) begin
           rec_cur  <= rec_pf[NH*REC_W-1:0];
           pf_state <= PF_EMPTY;
+          if (pf_start) begin
+            pf_fi    <= rs_n < WN'(MB);
+            pf_row   <= pf_row_now;
+            pf_iss   <= WRB'(1);
+            pf_cap   <= '0;
+            pf_state <= PF_FILL;
+          end
         end
         default: pf_state <= PF_EMPTY;
       endcase
       // commit
-      if (wv2 && we2 == '0) begin
+      if (wv1 && we1 == '0) begin
         wc_busy <= 1'b1;
         wc_beat <= '0;
         wc_row  <= wst_row;
-        wc_slot <= wslot2;
+        wc_slot <= wslot1;
       end else if (wc_busy) begin
         wc_beat <= wc_beat + 1'b1;
         if (wc_beat == WRB'(REC_BEATS - 1)) wc_busy <= 1'b0;
@@ -1240,9 +1371,9 @@ module qcldpc_dec_core
 `ifndef SYNTHESIS
   always_ff @(posedge clk) begin
     if (rst_n && state != S_INIT) begin
-      if (wv2 && we2 == '0 && wc_busy)
+      if (wv1 && we1 == '0 && wc_busy)
         $fatal(1, "qcldpc_dec_core: record commit still running when the next group starts");
-      if (wc_busy && wslot2 != wc_slot)
+      if (wc_busy && wslot1 != wc_slot)
         $fatal(1, "qcldpc_dec_core: record commit outlived its write group");
     end
   end
@@ -1395,7 +1526,7 @@ module qcldpc_dec_core
         end
         if (mode1 == M_RD) pending[addr1] <= 1'b1;
       end
-      if (wv2) pending[waddr2] <= 1'b0;
+      if (app_we_r) pending[app_waddr_r] <= 1'b0;   // when the write lands
     end
   end
 `endif

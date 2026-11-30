@@ -305,18 +305,25 @@ after it has been read. Both FIFOs are optional:
 
 **Status:** bit-exact with the model. Measured (Verilator, regression
 vectors):
-* **Decode:** about 9 030–9 120 clocks per iteration on long decodes, against
-  the ideal 8 732. The difference is a 3-clock write bubble at each layer
-  boundary while early termination runs, plus the check passes. The previous
-  one-group-at-a-time version took about 20 600.
+* **Decode:** about 9 200–9 300 clocks per iteration on long decodes, against
+  the ideal 8 732. The difference is a write bubble of about 6 clocks at each
+  layer boundary while early termination runs, plus the check passes. Before
+  pipelining for 200 MHz it was 9 030–9 120; the one-group-at-a-time first
+  version took about 20 600.
 * **Between decodes,** with the page FIFOs: 2 303 clocks for hard reads
   (2 296 is one APP word per clock), the output of one page and the load of
   the next in one pass. A soft page is limited by its 6 882 input beats:
   6 889 clocks. Before the page buffers, load and output took 4 593 + 4 652
   clocks for a hard read.
 * **First page:** 2 304 clocks from its first beat to decode start.
-* **Per page at 200 MHz:** about 7.0 iterations fit the 400 Mbit/s budget,
-  enough up to RBER ≈ 0.69% (`docs/architecture.md` §5.2).
+* **Per page at 200 MHz:** about 6.9 iterations fit the 400 Mbit/s budget,
+  enough up to RBER ≈ 0.68% (`docs/architecture.md` §5.2).
+* **Pipeline:** read engine: schedule, APP / sign read, rotate (register),
+  lane R_old (register), lane Q (register), min tracking with the Q and sign
+  writes. Write engine: schedule, Q read, lane new-message magnitude
+  (register), lane add / saturate (register), rotate (register), APP write
+  port (register). Read-to-write latency L is about 11 (the schedule allows
+  35).
 
 Next: trimming the control logic, and Vivado for timing.
 
@@ -429,10 +436,10 @@ no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
 
 | Module | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
 |---|---|---|---|---|
-| `qcldpc_dec_lane` (× 64) | 140 | – | 22 | – |
-| `qcldpc_dec_core` without the lanes | 22 730 | 16 | 9 537 | 78.5 |
+| `qcldpc_dec_lane` (× 64) | 141 | – | 69 | – |
+| `qcldpc_dec_core` without the lanes | 21 307 | 16 | 12 064 | 78.5 |
 | `qcldpc_dec_top` with FIFOs and counters | ≈ 1 110 | – | ≈ 1 030 | 10 |
-| **decoder** | **≈ 32 800** | **16** | **≈ 12 000** | **88.5** |
+| **decoder** | **≈ 31 400** | **16** | **≈ 17 500** | **88.5** |
 | encoder (`qcldpc_enc_top`) | 5 866 | 388 | 2 792 | 0 |
 
 * **Block RAM:** APP 40, C2V signs 18, Q buffer 9, C2V records 8, schedule
@@ -456,22 +463,24 @@ no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
 bit, the fabric levels (LUT, MUXF7, MUXF8) on the deepest path into it.
 Carry chains are fast compared with fabric hops, so they don't count as
 levels; endpoints whose deepest path goes through a CARRY4 chain are counted
-in their own group. Decoder at the defaults, 45 895 endpoint bits:
+in their own group. Decoder at the defaults, 57 292 endpoint bits:
 
-| Fabric levels | 0 | 1 | 2–4 | 5–7 | 8–10 | 11–15 | 16–17 | 18–24 | 30–37 |
-|---|---|---|---|---|---|---|---|---|---|
-| endpoints, no carry chain | 17 105 | 3 859 | 1 536 | 7 720 | 1 417 | 1 | – | 1 | – |
-| endpoints, with a carry chain | 901 | 1 900 | 150 | 292 | 2 770 | 2 776 | 4 566 | 645 | 256 |
-| cumulative | 39% | 52% | 55% | 73% | 82% | 88% | 98% | 99.4% | 100% |
+| Fabric levels | 0 | 1 | 2–4 | 5–7 | 8–10 | 11–15 | 16–17 | 18–20 |
+|---|---|---|---|---|---|---|---|---|
+| endpoints, no carry chain | 27 748 | 3 543 | 6 051 | 6 956 | 67 | 814 | 328 | 10 |
+| endpoints, with a carry chain | 901 | 1 973 | 2 923 | 2 350 | 2 679 | 943 | – | 6 |
+| cumulative | 50% | 60% | 75% | 91.5% | 96% | 99.4% | 99.97% | 100% |
 
-* **APP write data, 16 levels:** lane phase 2 (record decode, add,
-  saturate), the 6-stage write rotator and the write-data mux, into block
-  RAM. Q and sign writes reach 12: read rotator and Q subtract/saturate.
-* **Chain fix, up to 37:** the unsatisfied-row scan and working set. It runs
-  only after a failed decode, so it can be split over several clocks without
-  costing throughput.
-* **For 200 MHz** (about 0.4–0.5 ns per fabric level with routing on
-  Artix-7 -2, after a block-RAM read of about 2 ns) the datapath needs
-  pipelining: block-RAM output registers and registers after the rotators and
-  the lane arithmetic. That is the next RTL step.
+* **Datapath: at most 7 levels.** APP write register and APP / record
+  addresses 7; rotated APP word into the lanes, lane outputs and rotated
+  write data 6; inside a lane at most 5.
+* **Early-termination control: 16–18.** The check-pass bookkeeping
+  (`et_state`, `ck_layer`, the check masks, `et_n`, `armed`, `dec_stop`):
+  the next candidates for an extra register.
+* **Chain fix: up to 17** (working-set sort, flip generation). It runs only
+  after a failed decode; its scan, check-pass layer search and toggles were
+  rewritten as lowest-set-bit and one-hot logic, and its read-modify-write
+  of the APP word takes a clock more.
+* **Before pipelining** the APP write data had 16 levels and the chain fix
+  37 (44 counting each CARRY4).
 

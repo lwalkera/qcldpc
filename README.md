@@ -301,7 +301,7 @@ At 5/9/7, Nh = 32 needs 78.5 / 87.5 and Nh = 128 needs 104.5 / 113.5. At
 4/8/6 the figures are 77 / 86 and 97 / 106.
 
 **Logic (Yosys synthesis of the RTL, `syn/run_yosys.sh`):** the decoder
-(Nh = 64, 5/9/7) maps to about 33 k LUTs, 12 k flip-flops and 88.5 RAMB36,
+(Nh = 64, 5/9/7) maps to about 31 k LUTs, 17.5 k flip-flops and 88.5 RAMB36,
 with no DSPs; the 64 lanes are 9 k of those LUTs. The encoder is
 5.9 k LUTs and 2.8 k flip-flops. Yosys/ABC counts usually exceed Vivado's,
 so these are upper estimates; `rtl/README.md` has the breakdown. The earlier
@@ -310,10 +310,10 @@ output pass, and the chain-fix and early-termination control.
 
 | part | RAMB36 | LUTs | decoder (Nh = 64) uses: block RAM, hard / soft-page input FIFO (4/8/6) | LUTs |
 |---|---|---|---|---|
-| XC7A75T | 105 | 47 k | 83% / 92% (79% / 88%) | ≈ 69%: tight with the NAND and USB logic and the encoder |
-| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) | ≈ 52% |
-| XC7K70T | 135 | 41 k | 65% / 71% (61% / 68%) | ≈ 80% |
-| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% | ≤ 32% |
+| XC7A75T | 105 | 47 k | 83% / 92% (79% / 88%) | ≈ 67%: tight with the NAND and USB logic and the encoder |
+| **XC7A100T** | 135 | 63 k | 65% / 71% (61% / 68%) | ≈ 50% |
+| XC7K70T | 135 | 41 k | 65% / 71% (61% / 68%) | ≈ 77% |
+| XC7A200T, XC7K160T and up | ≥ 325 | ≥ 101 k | ≤ 30% | ≤ 31% |
 
 **Clock and lanes.** Block RAM isn't the limit. The datapath is short:
 subtract, saturate, 5-bit min compare, 4:1-mux rotator stages. 200 MHz is a
@@ -329,16 +329,16 @@ Nh = 64), and the RBER where the measured cost reaches it:
 | 200 MHz | 7.5 | ≈ 0.0069 | 15.0 |
 
 These budgets assume the ideal 8 732 clocks per iteration and no time outside
-decoding. The RTL measures about 9 050 per iteration and spends 2 303 clocks
+decoding. The RTL measures about 9 200 per iteration and spends 2 303 clocks
 per page on the combined output/load pass, so its budget at 200 MHz is about
-7.0 iterations. With the 5/9/7 costs (*Error floor*) that is 400 Mbit/s up to
-RBER ≈ 0.69%, against ≈ 0.71% for the ideal pipeline (≈ 0.66% at 180 MHz,
-≈ 0.60% at 150 MHz).
+6.9 iterations. With the 5/9/7 costs (*Error floor*) that is 400 Mbit/s up to
+RBER ≈ 0.68%, against ≈ 0.71% for the ideal pipeline (≈ 0.65% at 180 MHz,
+≈ 0.59% at 150 MHz).
 
 Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or larger.** An
-XC7K70T holds the decoder (80% of its LUTs) but leaves little for the rest.
-The RTL is not yet pipelined for 200 MHz: the APP datapath has about 16
-fabric levels between registers (`rtl/README.md`, *Logic levels*).
+XC7K70T holds the decoder (77% of its LUTs) but leaves little for the rest.
+The datapath is pipelined to at most 7 fabric levels between registers;
+some control paths are still at 16–18 (`rtl/README.md`, *Logic levels*).
 On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
 costs 17 more RAMB36 and about 6 k LUTs, and restores the margin.
 
@@ -640,6 +640,6 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
    overlapped read/write pipeline, page buffers with the next page's load
    overlapping the previous page's output, C2V records in block RAM through
    a narrow port. Yosys synthesis gives the resource counts
-   (`syn/run_yosys.sh`, `syn/logic_levels.py`). Next: pipeline the
-   datapath for 200 MHz (about 16 fabric levels today), then Vivado for
-   timing.
+   (`syn/run_yosys.sh`, `syn/logic_levels.py`); the datapath is pipelined
+   to at most 7 fabric levels. Next: the early-termination control paths
+   (16–18 levels), then Vivado for timing.
