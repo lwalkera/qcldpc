@@ -474,9 +474,16 @@ in their own group. Decoder at the defaults, 57 292 endpoint bits:
 * **Datapath: at most 7 levels.** APP write register and APP / record
   addresses 7; rotated APP word into the lanes, lane outputs and rotated
   write data 6; inside a lane at most 5.
-* **Early-termination control: 16–18.** The check-pass bookkeeping
-  (`et_state`, `ck_layer`, the check masks, `et_n`, `armed`, `dec_stop`):
-  the next candidates for an extra register.
+* **Early termination at a layer end: 3–6.** Everything except the layer's
+  own write parity is stable while the layer is written, so the decoder
+  keeps the results ready in registers (every other layer verified, a flip
+  cleared another layer's flag, the arming outcome for either parity). At the
+  layer end only the parity test and a few muxes remain. This costs 71
+  flip-flops, saves about 180 LUTs and no clocks; it was 16–18 levels in one
+  clock before. An extra clock per layer end would have cost 57 clocks per
+  iteration.
+* **Check-pass states: 12** (`et_state`, `ck_layer`, the flag update). They
+  run only occasionally, so a clock more there costs almost nothing.
 * **Chain fix: up to 17** (working-set sort, flip generation). It runs only
   after a failed decode; its scan, check-pass layer search and toggles were
   rewritten as lowest-set-bit and one-hot logic, and its read-modify-write

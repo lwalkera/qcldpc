@@ -442,7 +442,18 @@ module qcldpc_dec_core
   logic [NH-1:0]      wpar;
   logic               wfin, wfin_last;
   wire                et_go = wfin && wfin_last;   // a layer's writes are complete: run early termination
-  wire                wok_f = wok && !(|wpar);     // the layer's final verified flag
+  // Early termination is precomputed while a layer is written: everything
+  // but the layer's own write parity is stable for the whole layer, so at
+  // its end only the parity test and a few muxes remain.
+  logic               wnz;             // write parity nonzero (registered with wpar)
+  logic               clr_any;         // the layer flipped a sign (clr_mask != 0)
+  logic               clr_other;       // ... in a column shared with another layer
+  logic [MB-1:0]      et_oh;           // one-hot of the layer being written
+  logic               ok_at_l;         // its flag before this pass
+  logic               okx;             // every other layer is verified
+  logic [6:0]         et_unv;          // unverified layers, not counting this one
+  logic               arm_if1, arm_if0;   // arming condition if the layer verifies / not
+  wire                wok_f = wok && !wnz;         // the layer's final verified flag
 
   wire w_ok_start = slot_ready[w_head] && !dec_stop &&
                     (!slot_first[w_head] || et_n >= slot_n[w_head]) &&
@@ -837,6 +848,8 @@ module qcldpc_dec_core
         if (slot_first[w_head]) begin
           wok      <= 1'b1;
           clr_mask <= '0;
+          clr_any  <= 1'b0;
+          clr_other <= 1'b0;
           et_l     <= slot_l[w_head];
         end
       end else if (w_run && w_e == w_deg - WE'(1)) begin
@@ -883,8 +896,15 @@ module qcldpc_dec_core
       end
       // write stage 3: early-termination bookkeeping; rotate into stage 4
       if (wv3) begin
-        wpar <= ((we3 == '0) ? '0 : wpar) ^ lane_neg3;
-        if (|lane_flip3) clr_mask <= clr_mask | cmask3;   // never with a layer's first w_start
+        logic [NH-1:0] wp;
+        wp   = ((we3 == '0) ? '0 : wpar) ^ lane_neg3;
+        wpar <= wp;
+        wnz  <= |wp;
+        if (|lane_flip3) begin                              // never with a layer's first w_start
+          clr_mask <= clr_mask | cmask3;
+          if (cmask3 != '0)          clr_any   <= 1'b1;
+          if ((cmask3 & ~et_oh) != '0) clr_other <= 1'b1;
+        end
       end
       wv4 <= wv3;
       if (wv3) begin
@@ -900,18 +920,16 @@ module qcldpc_dec_core
       // ---------------------------------------------------- early termination
       case (et_state)
         E_IDLE: if (et_go) begin
-          logic [MB-1:0] excl, ok_n, failed_n;
-          excl            = clr_mask & ~(MB'(1) << et_l);
-          ok_n            = ok & ~excl;
-          failed_n        = failed & ~excl;
-          ok_n[et_l]      = wok_f;
-          failed_n[et_l]  = 1'b0;
-          ok              <= ok_n;
-          failed          <= failed_n;
+          // the flags of other layers sharing a flipped column are cleared; this
+          // layer's flag becomes wok_f
+          for (int i = 0; i < MB; i++) begin
+            ok[i]     <= et_oh[i] ? wok_f : (ok[i] & ~clr_mask[i]);
+            failed[i] <= et_oh[i] ? 1'b0  : (failed[i] & ~clr_mask[i]);
+          end
           layers_done     <= layers_done + 16'd1;
           tr_layer_done   <= 1'b1;
           tr_layer_flag   <= wok_f;
-          if (&ok_n) begin
+          if (wok_f && okx && !clr_other) begin   // every flag set
             if (cfg_et_en) begin
               converged <= 1'b1;
               dec_stop  <= 1'b1;
@@ -925,9 +943,8 @@ module qcldpc_dec_core
             ck_layer      <= '0;
             et_state      <= E_CHK_SEL;
           end else begin
-            // clr_mask == 0 leaves ok_n = ok with bit et_l set to wok_f
-            if (clr_mask == '0 &&
-                (MB - (int'(ok_cnt) - int'(ok[et_l]) + int'(wok_f))) <= int'(cfg_et_k)) armed <= 1'b1;
+            // clr_mask == 0 leaves the flags as they were with this one set to wok_f
+            if (!clr_any && (wok_f ? arm_if1 : arm_if0)) armed <= 1'b1;
             et_n <= et_n + WN'(1);
           end
         end
@@ -1289,6 +1306,15 @@ module qcldpc_dec_core
   end
 
   always_ff @(posedge clk) ok_cnt <= $bits(ok_cnt)'(popc(ok));
+  // layer-end precomputation (a few clocks of settling; a layer lasts >= 152)
+  always_ff @(posedge clk) begin
+    et_oh   <= MB'(1) << et_l;
+    ok_at_l <= |(ok & et_oh);
+    okx     <= &(ok | et_oh);
+    et_unv  <= 7'(MB) - 7'(ok_cnt) + 7'(ok_at_l);
+    arm_if1 <= int'(et_unv) - 1 <= int'(cfg_et_k);
+    arm_if0 <= int'(et_unv) <= int'(cfg_et_k);
+  end
 
   // ================================================================ record prefetch and commit
   // Prefetch: from EMPTY, read the next RS group's record (REC_BEATS beats,

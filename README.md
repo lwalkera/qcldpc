@@ -338,7 +338,8 @@ RBER ≈ 0.68%, against ≈ 0.71% for the ideal pipeline (≈ 0.65% at 180 MHz,
 Recommendation: **Nh = 64 at 200 MHz on an XC7A100T (-2) or larger.** An
 XC7K70T holds the decoder (77% of its LUTs) but leaves little for the rest.
 The datapath is pipelined to at most 7 fabric levels between registers;
-some control paths are still at 16–18 (`rtl/README.md`, *Logic levels*).
+check-pass and chain-fix control still reach 12–20 (`rtl/README.md`,
+*Logic levels*).
 On an Artix-7 -1, Nh = 64 still gives 400 Mbit/s to about RBER 0.006. Nh = 128
 costs 17 more RAMB36 and about 6 k LUTs, and restores the margin.
 
@@ -641,5 +642,5 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
    overlapping the previous page's output, C2V records in block RAM through
    a narrow port. Yosys synthesis gives the resource counts
    (`syn/run_yosys.sh`, `syn/logic_levels.py`); the datapath is pipelined
-   to at most 7 fabric levels. Next: the early-termination control paths
-   (16–18 levels), then Vivado for timing.
+   to at most 7 fabric levels. Next: the check-pass and chain-fix control
+   paths (12–20 levels), then Vivado for timing.

@@ -793,9 +793,11 @@ The contract has six parts:
   leaves comfortable room, an XC7K70T or XC7A75T is tight.
 * **Timing.** The datapath has at most 7 fabric levels (LUT and MUXF)
   between registers, which should suit 200 MHz on Artix-7 -2 (about 0.4–0.5 ns
-  per level with routing). Early-termination control still has paths of
-  16–18 levels and the chain fix up to 17; the chain fix runs only after a
-  failed decode and could be constrained as multicycle. Vivado is needed to
+  per level with routing). The layer-end early-termination update is
+  precomputed while the layer is written (3–6 levels at the end); the
+  check-pass states reach 12 levels and the chain fix up to 20; the chain
+  fix runs only after a failed decode and could be constrained as
+  multicycle. Vivado is needed to
   confirm.
 * **Real channel.** Asymmetric and retention/disturb error models, and soft-
   read threshold and LUT calibration. Current error rates assume BSC/AWGN
