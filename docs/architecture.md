@@ -129,8 +129,8 @@ flowchart LR
     end
     subgraph syn["step 1: info syndrome"]
         rom1[("column ROM<br/>(layer, shift) × 4<br/>per info column")]
-        rotE["z-bit rotator<br/>(or Nh-wide, banked)"]
-        lam[("λ RAM<br/>57 × 256 b")]
+        rotE["64-lane rotator<br/>(banked, one word per clock)"]
+        lam[("λ RAM<br/>228 × 64 b")]
         ub --> rotE --> xorL(("⊕")) --> lam
         lam --> xorL
         rom1 --> rotE
@@ -148,13 +148,17 @@ flowchart LR
   XORed into the λ rows of its 4 layers, using the column's 4 (layer, shift)
   pairs. So no page-sized info buffer is needed: the data can go to NAND as
   it passes.
-* **λ storage:** 57 × 256 b = 14.6 kbit, one RAMB36 or LUT-RAM. Its width
-  sets the rotator width.
-* **Cost:** 517 columns × 4 read-modify-writes. Each is one clock at
-  256 b/clock, or G clocks if it reuses the decoder's Nh-wide banked rotator
-  (G = 4 at Nh = 64). That is 2 068 clocks, or 8 272 at G = 4, about 41 µs
-  per page at 200 MHz. The 400 Mbit/s budget is 328 µs per page, so a narrow
-  encoder (Nh = 16, about 33 k clocks) is enough.
+* **λ storage:** 57 × 256 b = 14.6 kbit, stored banked like the decoder's
+  APP memory as 228 × 64 b: one RAMB36. Its width sets the rotator width.
+* **Cost:** 517 columns × 4 read-modify-writes of G = 4 words each: about
+  8 300 clocks, measured 8 898 per page with the parity phase, 44 µs at
+  200 MHz against the 328 µs budget of 400 Mbit/s. A 256-bit engine (one
+  clock per read-modify-write) took 2 414 clocks but twice the logic
+  (5.9 k against 3.3 k LUTs in Yosys).
+* **Why not a shift-register (LFSR-style) encoder:** it would work from the
+  generator matrix, whose parity part is 517 × 57 dense circulants, about
+  7.5 Mbit of ROM. Encoding from the sparse H needs 31 kbit, and its
+  dual-diagonal accumulation already is the cheap recursive part.
 * **Steps 2–3:** 57 XOR/rotate steps of 256 bits each, plus one rotation of
   p0.
 * **Test vectors:** `info.mem` → `parity.mem` in every `qcldpc vectors` set.
@@ -405,7 +409,7 @@ memory) the decoder needs 77.5 RAMB36.
 | core outside the lanes | 21 307 | 16 | 12 064 | 78.5 |
 | top: registers, debug counters, page FIFOs | ≈ 1 110 | – | ≈ 1 030 | 10 |
 | **decoder** | **≈ 31 400** | **16** | **≈ 17 500** | **88.5** |
-| encoder | 5 866 | 388 | 2 792 | 0 |
+| encoder | 3 292 | 44 | 2 298 | 3 |
 
 * **Where the core's logic goes:** the two lane rotators are about 6.9 k LUTs
   (6 stages × 576 2:1 muxes each, mapped stage by stage). The C2V records in

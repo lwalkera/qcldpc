@@ -91,30 +91,38 @@ set includes them. The default code's copies are in `codes/rtl_z256/`.
 * **Next frame:** input for it is accepted once the current frame's parity
   has been emitted.
 
-**Throughput** (measured, no stalls): 2 414 clocks per frame at 64 bits, or
-12 µs per page at 200 MHz, about 27× the 400 Mbit/s requirement. At 128 bits
-it is 2 298 clocks: the λ engine does 4 RMW per 256-bit block, so it holds
-input back (counted in `DBG_ENGINE_STALL`). At 8 bits the bus alone
-needs 18 352 clocks per frame, still about 3.6× the requirement (estimate;
-the 8-bit runs had random gaps).
+**Throughput** (measured, no stalls): 8 898 clocks per frame at 64 bits, or
+44 µs per page at 200 MHz, about 7× the 400 Mbit/s requirement (8 782 at
+128 bits). The λ engine takes G = 4 clocks per column entry, 16 per info
+block, so it holds input back to about one beat in four (counted in
+`DBG_ENGINE_STALL`). At 8 bits the bus alone needs 18 352 clocks per frame,
+still about 3.6× the requirement. The first version, with a 256-bit engine,
+took 2 414 clocks at 64 bits for about twice the logic.
 
 **Inside:**
 1. **Block assembler:** a 256-bit assembler. At the frame's last beat, the
    shortened tail of the last info block is zero-filled.
-2. **λ engine:** a two-stage read-modify-write that XORs `rot(u_c, s)` into
-   the λ row of each (layer, shift) of the column, one entry per clock.
-   * λ is a 57 × 256 b simple dual-port RAM.
-   * A same-cycle read of the row being written is forwarded.
-   * Per-row "written" flags replace clearing λ between frames.
-   * A running XOR of every rotated block gives Σλ, for p0.
-3. **Parity FSM:** p0 = rot(Σλ, −s_mid). Then
-   p_{r+1} = λ_r ⊕ p_r ⊕ [r = X_ROW]·rot(p0, s_mid), streamed out
-   `Z / DATA_W` beats per block.
+2. **λ engine:** banked like the decoder, `NE` = 64 lanes. Bit i of a
+   256-bit block is lane i / G of word i mod G (G = 4). A two-stage
+   read-modify-write XORs `rot(u_c, s)` into the λ row of each (layer, shift)
+   of the column, one 64-bit word per clock.
+   * λ is a 228 × 64 b simple dual-port RAM (one RAMB36).
+   * Word a of `rot(u, s)` is u's word (a + s) mod G, rotated by s / G lanes
+     (one more when a + s mod G wraps): a 64-lane, 6-stage rotator.
+   * Per-row "written" flags replace clearing λ between frames; a row's
+     later words take the flag its first word saw.
+   * A running XOR of every rotated word gives Σλ, for p0.
+3. **Parity FSM:** p0 = rot(Σλ, −s_mid). Then each λ row is read a word per
+   clock, and p_{r+1} = λ_r ⊕ p_r ⊕ [r = X_ROW]·rot(p0, s_mid) (constant
+   rotations: wiring) is streamed out `Z / DATA_W` beats per block.
 4. **Output FIFO:** absorbs output backpressure.
 
-**Resources (Yosys, see *Synthesis* below):** 5.9 k LUTs, 2.8 k flip-flops,
-0.4 k LUTs of LUT-RAM (the λ RAM) and no block RAM; the column ROM (517 × 60 b)
-maps to logic. Vivado might put the ROM in about 2 RAMB36.
+**Resources (Yosys, see *Synthesis* below):** 3.3 k LUTs, 2.3 k flip-flops
+and 3 RAMB36: the column ROM (517 × 60 b, marked `rom_style = "block"`) in 2,
+λ in 1. At most 7 fabric levels between registers. The 256-bit-wide first
+version needed 5.9 k LUTs, 2.8 k flip-flops and 0.4 k LUTs of LUT-RAM, with
+13 levels. Most of the remaining logic feeds seven 256-bit registers
+(assembler, handover block, Σλ, p0, previous and output parity, λ row).
 
 ### Register map
 
@@ -444,7 +452,7 @@ no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
 | `qcldpc_dec_core` without the lanes | 21 307 | 16 | 12 064 | 78.5 |
 | `qcldpc_dec_top` with FIFOs and counters | ≈ 1 110 | – | ≈ 1 030 | 10 |
 | **decoder** | **≈ 31 400** | **16** | **≈ 17 500** | **88.5** |
-| encoder (`qcldpc_enc_top`) | 5 866 | 388 | 2 792 | 0 |
+| encoder (`qcldpc_enc_top`) | 3 292 | 44 | 2 298 | 3 |
 
 * **Block RAM:** APP 40, C2V signs 18, Q buffer 9, C2V records 8, schedule
   ROM and chain-fix flip list 3.5, page FIFOs 10.

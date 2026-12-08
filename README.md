@@ -303,7 +303,7 @@ At 5/9/7, Nh = 32 needs 78.5 / 87.5 and Nh = 128 needs 104.5 / 113.5. At
 **Logic (Yosys synthesis of the RTL, `syn/run_yosys.sh`):** the decoder
 (Nh = 64, 5/9/7) maps to about 31 k LUTs, 17.5 k flip-flops and 88.5 RAMB36,
 with no DSPs; the 64 lanes are 9 k of those LUTs. The encoder is
-5.9 k LUTs and 2.8 k flip-flops. Yosys/ABC counts usually exceed Vivado's,
+3.3 k LUTs, 2.3 k flip-flops and 3 RAMB36. Yosys/ABC counts usually exceed Vivado's,
 so these are upper estimates; `rtl/README.md` has the breakdown. The earlier
 hand estimate (about 11 k LUTs) left out the record slots, the loader and
 output pass, and the chain-fix and early-termination control.
