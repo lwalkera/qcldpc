@@ -646,3 +646,7 @@ codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem,
    (`syn/run_yosys.sh`, `syn/logic_levels.py`); the datapath is pipelined
    to at most 7 fabric levels, early termination too, and the chain fix to
    14. Next: Vivado for timing.
+
+## License
+
+GNU General Public License v3.0; see [`LICENSE`](LICENSE).
