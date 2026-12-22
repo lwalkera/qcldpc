@@ -13,7 +13,7 @@
 #   chain     planted 6-bit parity chains (chain fix rescues, post flips)
 #   kbchain   a column-kb bit held wrong by two planted chains (rescued only
 #             through a kb candidate: working-set toggles)
-# Every frame carries its command on s_axis_cmd; even and odd frames select
+# Every frame carries its command on s_axi_st_cmd; even and odd frames select
 # different hard-LUT tables (the other two hold a wrong LUT), per configuration.
 # Usage: tb/run_dec_regress.sh <qcldpc binary> <work dir>
 set -euo pipefail

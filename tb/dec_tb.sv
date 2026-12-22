@@ -7,7 +7,7 @@
 // post.mem), the decoded bytes with hard.mem and the status beat with
 // expect.svh. Configuration (read mode, LUT, iteration limit, ET threshold,
 // chain fix) comes from the set's vectors_pkg.sv and lut.mem. Each frame's
-// command (read mode, hard-LUT index) goes on s_axis_cmd with its first beat; even
+// command (read mode, hard-LUT index) goes on s_axi_st_cmd with its first beat; even
 // frames select hard table lut_a and odd frames lut_b, which both hold the
 // set's LUT, while the other tables hold it negated. The status beat must
 // echo the command.
@@ -80,9 +80,9 @@ module dec_tb;
       .LOFF_FILE({VDIR, "/layer_offset.mem"}), .CMASK_FILE({VDIR, "/col_layer_mask.mem"})
     ) dut (
       .aclk, .aresetn(rst_n),
-      .s_axis_tdata(s_tdata), .s_axis_tvalid(s_tvalid), .s_axis_tready(s_tready), .s_axis_tlast(s_tlast),
-      .s_axis_cmd(s_cmd),
-      .m_axis_tdata(m_tdata), .m_axis_tvalid(m_tvalid), .m_axis_tready(m_tready), .m_axis_tlast(m_tlast),
+      .s_axi_st_tdata(s_tdata), .s_axi_st_tvalid(s_tvalid), .s_axi_st_tready(s_tready), .s_axi_st_tlast(s_tlast),
+      .s_axi_st_cmd(s_cmd),
+      .m_axi_st_tdata(m_tdata), .m_axi_st_tvalid(m_tvalid), .m_axi_st_tready(m_tready), .m_axi_st_tlast(m_tlast),
       .psel, .penable, .pwrite, .paddr, .pwdata, .prdata, .pready, .pslverr, .irq,
       .tr_app_we, .tr_app_addr, .tr_app_data, .tr_rec_we, .tr_rec_data,
       .tr_layer_done, .tr_layer_flag, .tr_check, .tr_check_after, .tr_check_mask, .tr_check_pass,

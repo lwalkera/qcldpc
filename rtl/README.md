@@ -46,9 +46,11 @@ set includes them. The default code's copies are in `codes/rtl_z256/`.
 
 * **Clock and reset:** one clock, `aclk`, for streams and APB. `aresetn` is
   synchronous and active low.
-* **AXI4-Stream data:** `tdata`, `tvalid`, `tready`, `tlast`; there is no
+* **AXI4-Stream data:** ports `s_axi_st_*` (in) and `m_axi_st_*` (out), with
+  `X_INTERFACE_INFO` attributes that map them to Vivado's AXI4-Stream
+  interface. Signals `tdata`, `tvalid`, `tready`, `tlast`; there is no
   `tkeep` or `tstrb`, and a TUSER signal only where a block says so: the
-  decoder's frame command, `s_axis_cmd`, named for what it carries.
+  decoder's frame command, `s_axi_st_cmd`, named for what it carries.
   `DATA_W` is a parameter and a multiple of 8.
   Bytes are little-endian, byte 0 in `tdata[7:0]`. Bits are LSB-first: bit i
   of beat b is stream bit `b·DATA_W + i`. This is the same order as the
@@ -85,9 +87,9 @@ set includes them. The default code's copies are in `codes/rtl_z256/`.
 | `ROM_FILE` | `"enc_columns.mem"` | column ROM image |
 
 **Streams:**
-* **Input `s_axis`:** one frame of info is `INFO_BITS / DATA_W` beats,
+* **Input `s_axi_st`:** one frame of info is `INFO_BITS / DATA_W` beats,
   16,528 B (2,066 beats at 64 bits).
-* **Output `m_axis`:** the codeword in transmission order. That is the info,
+* **Output `m_axi_st`:** the codeword in transmission order. That is the info,
   passed through as it arrives, then parity blocks p0, p1 … p56. In total
   18,352 B (2,294 beats at 64 bits), with `tlast` on the last beat.
 * **Next frame:** input for it is accepted once the current frame's parity
@@ -145,11 +147,11 @@ version needed 5.9 k LUTs, 2.8 k flip-flops and 0.4 k LUTs of LUT-RAM, with
 
 | Offset | Name | Counts |
 |---|---|---|
-| 0x100 | DBG_IN_BEATS | `s_axis` beats accepted |
-| 0x104 | DBG_IN_STALL | cycles `s_axis_tvalid` and not `tready`: the source waits |
+| 0x100 | DBG_IN_BEATS | `s_axi_st` beats accepted |
+| 0x104 | DBG_IN_STALL | cycles `s_axi_st_tvalid` and not `tready`: the source waits |
 | 0x108 | DBG_ENGINE_STALL | of those, cycles the λ engine was still busy with the previous block |
-| 0x10C | DBG_OUT_BEATS | `m_axis` beats delivered |
-| 0x110 | DBG_OUT_BACKPRESSURE | cycles `m_axis_tvalid` and not `tready`: the sink is slow |
+| 0x10C | DBG_OUT_BEATS | `m_axi_st` beats delivered |
+| 0x110 | DBG_OUT_BACKPRESSURE | cycles `m_axi_st_tvalid` and not `tready`: the sink is slow |
 | 0x114 | DBG_FIFO_LEVEL | output FIFO occupancy now |
 | 0x118 | DBG_FIFO_MAX | output FIFO high-water mark |
 | 0x11C | DBG_FIFO_FULL | cycles the output FIFO was full |
@@ -199,13 +201,13 @@ Bit-exact with `FixedDecoder`. The core implements:
 | `SCHED_FILE`, `GSTART_FILE`, `LOFF_FILE`, `CMASK_FILE` | | ROM images: schedule order, group starts, layer offsets, column-to-layer masks |
 
 **Streams:**
-* **Input `s_axis`:** one page of read patterns in transmitted order,
+* **Input `s_axi_st`:** one page of read patterns in transmitted order,
   `READ_BITS` (1 or 3, from the frame's command) bits per codeword bit, packed
   LSB-first across beats. That is `N_TX · READ_BITS / DATA_W` beats per frame:
   2,294 for a hard read or 6,882 for a soft read, at 64 bits. The layout is
   described below under *Read-pattern layout*.
-* **Frame command, `s_axis_cmd[2:0]`:** read on a frame's first beat and
-  ignored on the others. It is the `s_axis` interface's TUSER signal; an
+* **Frame command, `s_axi_st_cmd[2:0]`:** read on a frame's first beat and
+  ignored on the others. It is the `s_axi_st` interface's TUSER signal; an
   `X_INTERFACE_INFO` attribute maps it as such for Vivado IP packaging.
 
   | Bits | Field | Meaning |
@@ -217,7 +219,7 @@ Bit-exact with `FixedDecoder`. The core implements:
   queue with their pages: a controller can send a normal read, a read with
   the die's neighbour-wordline compensation and a soft re-read back to back,
   each decoded with its own table. The status beat echoes the command.
-* **Output `m_axis`:** the decoded info, 16,528 B in byte order (2,066 beats
+* **Output `m_axi_st`:** the decoded info, 16,528 B in byte order (2,066 beats
   at 64 bits), then one status beat with `tlast` (below). A failed decode
   still delivers its hard decisions, flagged as not converged.
 
@@ -239,7 +241,7 @@ A frame with [16] = 0 also counts in `FRAMES_FAILED` and sets
 `STATUS.DECODE_FAIL`; one with [17] = 1 counts in `FRAMES_RESCUED`. In a NAND
 controller, [16] = 0 is the cue for a soft re-read.
 
-**Read-pattern layout on `s_axis`:**
+**Read-pattern layout on `s_axi_st`:**
 * **Codeword bit order:** transmitted order, the same as the encoder output
   and the NAND page: info bits 0 … 132,223 (16,528 bytes), then the parity
   block columns kb, kb+1, … (14,592 bits). The 128 shortened bits at the end
@@ -275,7 +277,7 @@ per page outside decoding: it reads page n's hard decisions out of the APP
 RAM while it writes page n+1's LLRs in, column by column, each info column
 after it has been read. Both FIFOs are optional:
 * **Depth 0:** no FIFO, and none of its block RAM (5 RAMB36 each). The core
-  stalls `s_axis` while decoding and `m_axis` back-pressure stalls the pass.
+  stalls `s_axi_st` while decoding and `m_axi_st` back-pressure stalls the pass.
   Use this behind a DMA engine that keeps pages in external memory and
   streams them at the core's pace.
 * **Small depths (≤ 64):** distributed-RAM FIFOs that only smooth the
@@ -375,8 +377,8 @@ Next: Vivado for timing.
 | 0x054 | FRAMES_FAILED | RO | frames not converged |
 | 0x058 | FRAMES_RESCUED | RO | frames rescued by the chain fix |
 
-The frame command (`s_axis_cmd`) is sampled when a frame's first beat is accepted on
-`s_axis` and travels with the frame. The registers are used when the frame
+The frame command (`s_axi_st_cmd`) is sampled when a frame's first beat is accepted on
+`s_axi_st` and travels with the frame. The registers are used when the frame
 reaches the core: `ITER_LIMIT` when its first beat leaves the input FIFO,
 `LUT_*` while it loads, `ET_*` and `CHAIN_FIX_EN` while it decodes. With
 frames queued in the FIFO, change them only between bursts (STATUS.BUSY = 0
@@ -386,13 +388,13 @@ and the source idle).
 
 | Offset | Name | Counts |
 |---|---|---|
-| 0x100 | DBG_IN_BEATS | `s_axis` beats accepted |
-| 0x104 | DBG_IN_STALL | cycles `s_axis_tvalid` and not `tready` |
+| 0x100 | DBG_IN_BEATS | `s_axi_st` beats accepted |
+| 0x104 | DBG_IN_STALL | cycles `s_axi_st_tvalid` and not `tready` |
 | 0x108 | DBG_IN_FIFO_LEVEL | input FIFO occupancy now |
 | 0x10C | DBG_IN_FIFO_MAX | input FIFO high-water mark |
 | 0x110 | DBG_IN_FIFO_FULL | cycles the input FIFO was full |
-| 0x114 | DBG_OUT_BEATS | `m_axis` beats delivered, status beats included |
-| 0x118 | DBG_OUT_BACKPRESSURE | cycles `m_axis_tvalid` and not `tready` |
+| 0x114 | DBG_OUT_BEATS | `m_axi_st` beats delivered, status beats included |
+| 0x118 | DBG_OUT_BACKPRESSURE | cycles `m_axi_st_tvalid` and not `tready` |
 | 0x11C | DBG_OUT_FIFO_LEVEL | output FIFO occupancy now |
 | 0x120 | DBG_OUT_FIFO_MAX | output FIFO high-water mark |
 | 0x124 | DBG_OUT_FIFO_FULL | cycles the output FIFO was full |
@@ -427,7 +429,7 @@ by event, against the model's dumps:
 * every chain-fix flip;
 * the decoded bytes and the status beat.
 
-Every frame carries its command on `s_axis_cmd`. Even and odd frames select
+Every frame carries its command on `s_axi_st_cmd`. Even and odd frames select
 different hard tables, and both hold the set's LUT. The other two tables
 hold it negated, so a wrong selection breaks the trace comparison. Each
 status beat must echo its frame's command. In the top modes it also

@@ -1,7 +1,7 @@
 // QC-LDPC decoder top: AXI4-Stream in/out through FIFOs, APB3 registers,
 // optional debug counters. Register map: rtl/README.md.
 //
-//   s_axis (read patterns) -> input FIFO -> qcldpc_dec_core -> output FIFO -> m_axis
+//   s_axi_st (read patterns) -> input FIFO -> qcldpc_dec_core -> output FIFO -> m_axi_st
 //   (decoded info bytes, then one status beat with tlast)
 //
 // Page buffers: by default each FIFO holds one page (the input FIFO one
@@ -13,14 +13,18 @@
 // external memory and streams them at the core's pace); small depths give
 // plain distributed-RAM FIFOs.
 //
-// Frame command on s_axis_cmd, sampled with a frame's first beat and ignored
+// Frame command on s_axi_st_cmd, sampled with a frame's first beat and ignored
 // on the others: CMD_SOFT = read mode (0: 1-bit hard, 1: 3-bit soft), CMD_LUT
 // = hard-LUT index (LUT_HARD table 0..3; ignored for soft reads). It is the
-// s_axis interface's TUSER signal (X_INTERFACE_INFO maps it for Vivado IP
+// s_axi_st interface's TUSER signal (X_INTERFACE_INFO maps it for Vivado IP
 // packaging), named for what it carries. It
 // travels with the frame through the input FIFO, so commands can be queued:
 // each frame decodes with the mode and table it was sent with, and its status
 // beat echoes them.
+//
+// Stream ports are named s_axi_st_* / m_axi_st_* (AXI4-Stream); the
+// X_INTERFACE_INFO attributes map them to Vivado's AXI4-Stream interface,
+// which would otherwise take an s_axi_ prefix for memory-mapped AXI.
 //
 // One clock (aclk) for streams and APB; aresetn is synchronous, active low.
 // The tr_* outputs are the core's trace taps for testbenches; leave them
@@ -48,17 +52,25 @@ module qcldpc_dec_top
   input  logic              aclk,
   input  logic              aresetn,
   // read patterns in
-  input  logic [DATA_W-1:0] s_axis_tdata,
-  input  logic              s_axis_tvalid,
-  output logic              s_axis_tready,
-  input  logic              s_axis_tlast,
-  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axis TUSER" *)
-  input  logic [2:0]        s_axis_cmd,   // frame command, first beat: CMD_SOFT, CMD_LUT
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TDATA" *)
+  input  logic [DATA_W-1:0] s_axi_st_tdata,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TVALID" *)
+  input  logic              s_axi_st_tvalid,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TREADY" *)
+  output logic              s_axi_st_tready,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TLAST" *)
+  input  logic              s_axi_st_tlast,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TUSER" *)
+  input  logic [2:0]        s_axi_st_cmd,   // frame command, first beat: CMD_SOFT, CMD_LUT
   // decoded info + status out
-  output logic [DATA_W-1:0] m_axis_tdata,
-  output logic              m_axis_tvalid,
-  input  logic              m_axis_tready,
-  output logic              m_axis_tlast,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_axi_st TDATA" *)
+  output logic [DATA_W-1:0] m_axi_st_tdata,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_axi_st TVALID" *)
+  output logic              m_axi_st_tvalid,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_axi_st TREADY" *)
+  input  logic              m_axi_st_tready,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_axi_st TLAST" *)
+  output logic              m_axi_st_tlast,
   // APB3 slave
   input  logic              psel,
   input  logic              penable,
@@ -90,7 +102,7 @@ module qcldpc_dec_top
   localparam int ILW = $clog2(IN_FIFO_DEPTH + 2);
   localparam int OLW = $clog2(OUT_FIFO_DEPTH + 2);
   localparam int HARD_BEATS = N_TX / DATA_W;
-  // s_axis_cmd fields
+  // s_axi_st_cmd fields
   localparam int CMD_SOFT = 0;          // read mode: 0 hard 1-bit, 1 soft 3-bit
   localparam int CMD_LUT  = 1;          // [CMD_LUT +: 2]: hard-LUT index
   localparam int SOFT_BEATS = 3 * N_TX / DATA_W;
@@ -111,19 +123,19 @@ module qcldpc_dec_top
   end
 
   // ---------------------------------------------------------------- command tag
-  // Frames are counted by beats on s_axis; each beat carries its frame's
-  // command, taken from s_axis_cmd on the first beat.
+  // Frames are counted by beats on s_axi_st; each beat carries its frame's
+  // command, taken from s_axi_st_cmd on the first beat.
   logic [$clog2(SOFT_BEATS + 1)-1:0] tag_beats;   // beats of the current frame so far, 0 = between frames
   logic [2:0]                        tag_cmd;
-  wire  s_acc     = s_axis_tvalid && s_axis_tready;
-  wire  [2:0] beat_cmd = (tag_beats == '0) ? s_axis_cmd : tag_cmd;
+  wire  s_acc     = s_axi_st_tvalid && s_axi_st_tready;
+  wire  [2:0] beat_cmd = (tag_beats == '0) ? s_axi_st_cmd : tag_cmd;
   wire  beat_soft = beat_cmd[CMD_SOFT];
   always_ff @(posedge aclk) begin
     if (!core_rst_n) begin
       tag_beats <= '0;
       tag_cmd   <= '0;
     end else if (s_acc) begin
-      if (tag_beats == '0) tag_cmd <= s_axis_cmd;
+      if (tag_beats == '0) tag_cmd <= s_axi_st_cmd;
       tag_beats <= (tag_beats + 1'b1 == $bits(tag_beats)'(beat_soft ? SOFT_BEATS : HARD_BEATS))
                    ? '0 : tag_beats + 1'b1;
     end
@@ -138,13 +150,13 @@ module qcldpc_dec_top
   if (IN_FIFO_DEPTH > 0) begin : g_ififo
     qcldpc_sync_fifo #(.WIDTH(DATA_W + 4), .DEPTH(IN_FIFO_DEPTH), .DEBUG(DEBUG)) u_ififo (
       .clk(aclk), .rst_n(core_rst_n),
-      .in_valid(s_axis_tvalid), .in_ready(s_axis_tready), .in_data({beat_cmd, s_axis_tlast, s_axis_tdata}),
+      .in_valid(s_axi_st_tvalid), .in_ready(s_axi_st_tready), .in_data({beat_cmd, s_axi_st_tlast, s_axi_st_tdata}),
       .out_valid(ci_valid), .out_ready(ci_ready), .out_data({ci_cmd, ci_last, ci_data}),
       .level(ififo_level), .dbg_clear, .dbg_max_level(ififo_max), .dbg_full_cycles(ififo_full)
     );
   end else begin : g_no_ififo
-    assign {ci_cmd, ci_last, ci_data, ci_valid} = {beat_cmd, s_axis_tlast, s_axis_tdata, s_axis_tvalid};
-    assign s_axis_tready = ci_ready;
+    assign {ci_cmd, ci_last, ci_data, ci_valid} = {beat_cmd, s_axi_st_tlast, s_axi_st_tdata, s_axi_st_tvalid};
+    assign s_axi_st_tready = ci_ready;
     assign ififo_level   = '0;
     assign ififo_max     = '0;
     assign ififo_full    = '0;
@@ -182,12 +194,12 @@ module qcldpc_dec_top
     qcldpc_sync_fifo #(.WIDTH(DATA_W + 1), .DEPTH(OUT_FIFO_DEPTH), .DEBUG(DEBUG)) u_ofifo (
       .clk(aclk), .rst_n(core_rst_n),
       .in_valid(co_valid), .in_ready(co_ready), .in_data({co_last, co_data}),
-      .out_valid(m_axis_tvalid), .out_ready(m_axis_tready), .out_data({m_axis_tlast, m_axis_tdata}),
+      .out_valid(m_axi_st_tvalid), .out_ready(m_axi_st_tready), .out_data({m_axi_st_tlast, m_axi_st_tdata}),
       .level(ofifo_level), .dbg_clear, .dbg_max_level(ofifo_max), .dbg_full_cycles(ofifo_full)
     );
   end else begin : g_no_ofifo
-    assign {m_axis_tlast, m_axis_tdata, m_axis_tvalid} = {co_last, co_data, co_valid};
-    assign co_ready    = m_axis_tready;
+    assign {m_axi_st_tlast, m_axi_st_tdata, m_axi_st_tvalid} = {co_last, co_data, co_valid};
+    assign co_ready    = m_axi_st_tready;
     assign ofifo_level = '0;
     assign ofifo_max   = '0;
     assign ofifo_full  = '0;
@@ -205,13 +217,13 @@ module qcldpc_dec_top
     else if (frame_done)  in_frame <= 1'b0;
   end
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c0 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
-    .inc(s_axis_tvalid && s_axis_tready), .value(c_in_beats));
+    .inc(s_axi_st_tvalid && s_axi_st_tready), .value(c_in_beats));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c1 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
-    .inc(s_axis_tvalid && !s_axis_tready), .value(c_in_stall));
+    .inc(s_axi_st_tvalid && !s_axi_st_tready), .value(c_in_stall));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c2 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
-    .inc(m_axis_tvalid && m_axis_tready), .value(c_out_beats));
+    .inc(m_axi_st_tvalid && m_axi_st_tready), .value(c_out_beats));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c3 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
-    .inc(m_axis_tvalid && !m_axis_tready), .value(c_out_bp));
+    .inc(m_axi_st_tvalid && !m_axi_st_tready), .value(c_out_bp));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c4 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
     .inc(phase == 2'd1), .value(c_load));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c5 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),

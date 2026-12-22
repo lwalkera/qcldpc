@@ -1,8 +1,12 @@
 // QC-LDPC encoder top: AXI4-Stream in/out, APB3 registers, optional debug
 // counters. Register map: rtl/README.md.
 //
-//   s_axis (info, INFO_BITS/DATA_W beats per frame)
-//        -> qcldpc_enc_core -> output FIFO (FIFO_DEPTH beats) -> m_axis (codeword)
+//   s_axi_st (info, INFO_BITS/DATA_W beats per frame)
+//        -> qcldpc_enc_core -> output FIFO (FIFO_DEPTH beats) -> m_axi_st (codeword)
+//
+// Stream ports are named s_axi_st_* / m_axi_st_* (AXI4-Stream); the
+// X_INTERFACE_INFO attributes map them to Vivado's AXI4-Stream interface,
+// which would otherwise take an s_axi_ prefix for memory-mapped AXI.
 //
 // One clock (aclk) for streams and APB; aresetn is synchronous, active low.
 module qcldpc_enc_top
@@ -16,15 +20,23 @@ module qcldpc_enc_top
   input  logic              aclk,
   input  logic              aresetn,
   // info in
-  input  logic [DATA_W-1:0] s_axis_tdata,
-  input  logic              s_axis_tvalid,
-  output logic              s_axis_tready,
-  input  logic              s_axis_tlast,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TDATA" *)
+  input  logic [DATA_W-1:0] s_axi_st_tdata,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TVALID" *)
+  input  logic              s_axi_st_tvalid,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TREADY" *)
+  output logic              s_axi_st_tready,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axi_st TLAST" *)
+  input  logic              s_axi_st_tlast,
   // codeword out
-  output logic [DATA_W-1:0] m_axis_tdata,
-  output logic              m_axis_tvalid,
-  input  logic              m_axis_tready,
-  output logic              m_axis_tlast,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_axi_st TDATA" *)
+  output logic [DATA_W-1:0] m_axi_st_tdata,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_axi_st TVALID" *)
+  output logic              m_axi_st_tvalid,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_axi_st TREADY" *)
+  input  logic              m_axi_st_tready,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 m_axi_st TLAST" *)
+  output logic              m_axi_st_tlast,
   // APB3 slave
   input  logic              psel,
   input  logic              penable,
@@ -50,7 +62,7 @@ module qcldpc_enc_top
 
   qcldpc_enc_core #(.DATA_W(DATA_W), .ROM_FILE(ROM_FILE)) u_core (
     .clk(aclk), .rst_n(core_rst_n), .enable(ctrl_enable),
-    .s_tdata(s_axis_tdata), .s_tvalid(s_axis_tvalid), .s_tready(s_axis_tready), .s_tlast(s_axis_tlast),
+    .s_tdata(s_axi_st_tdata), .s_tvalid(s_axi_st_tvalid), .s_tready(s_axi_st_tready), .s_tlast(s_axi_st_tlast),
     .o_data, .o_valid, .o_ready, .o_last,
     .busy, .parity_phase, .frame_start, .frame_done,
     .err_tlast_early(err_early), .err_tlast_missing(err_missing), .engine_stall
@@ -62,22 +74,22 @@ module qcldpc_enc_top
   qcldpc_sync_fifo #(.WIDTH(DATA_W + 1), .DEPTH(FIFO_DEPTH), .DEBUG(DEBUG)) u_ofifo (
     .clk(aclk), .rst_n(core_rst_n),
     .in_valid(o_valid), .in_ready(o_ready), .in_data({o_last, o_data}),
-    .out_valid(m_axis_tvalid), .out_ready(m_axis_tready), .out_data({m_axis_tlast, m_axis_tdata}),
+    .out_valid(m_axi_st_tvalid), .out_ready(m_axi_st_tready), .out_data({m_axi_st_tlast, m_axi_st_tdata}),
     .level(fifo_level), .dbg_clear, .dbg_max_level(fifo_max), .dbg_full_cycles(fifo_full)
   );
 
   // ---------------------------------------------------------------- debug counters
   logic [31:0] c_in_beats, c_in_stall, c_eng_stall, c_out_beats, c_out_bp, c_frame_cycles, c_last_frame;
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c0 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
-    .inc(s_axis_tvalid && s_axis_tready), .value(c_in_beats));
+    .inc(s_axi_st_tvalid && s_axi_st_tready), .value(c_in_beats));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c1 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
-    .inc(s_axis_tvalid && !s_axis_tready), .value(c_in_stall));
+    .inc(s_axi_st_tvalid && !s_axi_st_tready), .value(c_in_stall));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c2 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
     .inc(engine_stall), .value(c_eng_stall));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c3 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
-    .inc(m_axis_tvalid && m_axis_tready), .value(c_out_beats));
+    .inc(m_axi_st_tvalid && m_axi_st_tready), .value(c_out_beats));
   qcldpc_dbg_cnt #(.ENABLE(DEBUG)) u_c4 (.clk(aclk), .rst_n(aresetn), .clear(dbg_clear),
-    .inc(m_axis_tvalid && !m_axis_tready), .value(c_out_bp));
+    .inc(m_axi_st_tvalid && !m_axi_st_tready), .value(c_out_bp));
   // cycles from a frame's first info beat to its last parity beat into the FIFO
   logic in_frame;
   always_ff @(posedge aclk) begin

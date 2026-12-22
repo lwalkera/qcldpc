@@ -37,8 +37,8 @@ module enc_tb;
 
   qcldpc_enc_top #(.DATA_W(DATA_W), .FIFO_DEPTH(FIFO_DEPTH), .DEBUG(DEBUG), .ROM_FILE(ROM_FILE)) dut (
     .aclk, .aresetn,
-    .s_axis_tdata(s_tdata), .s_axis_tvalid(s_tvalid), .s_axis_tready(s_tready), .s_axis_tlast(s_tlast),
-    .m_axis_tdata(m_tdata), .m_axis_tvalid(m_tvalid), .m_axis_tready(m_tready), .m_axis_tlast(m_tlast),
+    .s_axi_st_tdata(s_tdata), .s_axi_st_tvalid(s_tvalid), .s_axi_st_tready(s_tready), .s_axi_st_tlast(s_tlast),
+    .m_axi_st_tdata(m_tdata), .m_axi_st_tvalid(m_tvalid), .m_axi_st_tready(m_tready), .m_axi_st_tlast(m_tlast),
     .psel, .penable, .pwrite, .paddr, .pwdata, .prdata, .pready, .pslverr, .irq
   );
 

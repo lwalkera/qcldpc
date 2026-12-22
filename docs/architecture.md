@@ -373,7 +373,7 @@ table and four hard tables. A hard read's reliability depends on how the die
 read the page (with or without its own neighbour-wordline compensation, for
 example), so each read type can have its own hard table; soft reads already
 resolve the threshold shifts. Each frame carries a command on the input stream
-(`s_axis_cmd`, the stream's TUSER, on its first beat): its read mode and, for a hard read, which hard
+(`s_axi_st_cmd`, the stream's TUSER, on its first beat): its read mode and, for a hard read, which hard
 table to use. Commands therefore queue with their pages, and the status beat
 echoes them.
 
@@ -491,11 +491,11 @@ retries that already cost a NAND re-read.
 
 ```mermaid
 sequenceDiagram
-    participant S as source (s_axis)
+    participant S as source (s_axi_st)
     participant I as input FIFO (1 page)
     participant D as decoder core
     participant O as output FIFO (1 page)
-    participant K as sink (m_axis)
+    participant K as sink (m_axi_st)
     S->>I: page n+1 (while page n decodes)
     Note over D: decode page n
     D->>O: page n output pass: info columns read from APP
@@ -517,7 +517,7 @@ sequenceDiagram
   itself, so a DMA engine with pages in external memory can feed it directly,
   saving 10 RAMB36.
 * **Command per frame.** Each page's first beat carries its command on
-  `s_axis_cmd` (read mode and hard-LUT index), and the top tags every beat with it
+  `s_axi_st_cmd` (read mode and hard-LUT index), and the top tags every beat with it
   on the way into the input FIFO. Pages queued there keep the command they
   were sent with, so a controller can queue reads of different types without
   touching registers between them.
