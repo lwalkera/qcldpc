@@ -142,8 +142,8 @@ flag updates after each layer, check passes armed and run as described in
 *Early termination*. It sets the number of layers processed.
 
 **Encoder:** the parity part is dual-diagonal (IRA, as in 802.11n/5G-NR). The
-encoder is the info-part syndrome per block row (the same banked memory plus
-Nh rotator), followed by an XOR accumulator; see `include/qcldpc/encoder.hpp`.
+encoder is the info-part syndrome per block row (banked like the decoder's
+APP memory, with its own 64-lane rotator), followed by an XOR accumulator; see `include/qcldpc/encoder.hpp`.
 
 ## First results (earlier code, fixed 4/8/6-bit, Nh-independent)
 
@@ -262,7 +262,7 @@ it sustains 400 Mbit/s up to about RBER 0.0069. Without overlap, it does so up
 to about 0.006. With the earlier full-sweep early termination, those limits
 were 0.0065 and 0.0055.
 Block RAM is about the same as at Nh = 32 (see *FPGA target*). The cost is
-lanes and two 64 × 8 b, 6-stage rotators. Pages that hit
+lanes and two 64 × 9 b, 6-stage rotators. Pages that hit
 max iterations, or need a soft re-read, need an input queue to absorb them,
 because a page that runs the full 30 iterations (the default limit) takes about 4× the per-page budget.
 
@@ -619,17 +619,20 @@ against `parity.mem`.
 ## Layout
 
 ```
-include/qcldpc/  code.hpp encoder.hpp decoder.hpp channel.hpp schedule.hpp vectors.hpp fpga.hpp
+include/qcldpc/  code.hpp encoder.hpp decoder.hpp channel.hpp schedule.hpp floor.hpp vectors.hpp
+                 fpga.hpp
 src/             code.cpp (construction, cycles, I/O, RTL export) encoder.cpp decoder.cpp channel.cpp
                  schedule.cpp (pipeline model, schedule optimiser, schedule ROM export)
+                 floor.cpp (trapping-set search, parity-chain importance sampling)
                  vectors.cpp (testbench vector dump) fpga.cpp (7-series block-RAM map) main.cpp
 tests/           test_qcldpc.cpp
-tb/              vec_replay_tb.sv, run_vectors.sh (Verilator replay of a vector set)
 docs/            architecture.md, figures/ (make_figures.py regenerates the SVG charts)
 rtl/             SystemVerilog encoder and decoder (AXI4-Stream + APB3, debug counters,
                  verified bit-exact against the model); see rtl/README.md
-tb/              also enc_tb.sv / dec_tb.sv and their run / regression scripts
-syn/             run_yosys.sh: 7-series resource estimate (sv2v + Yosys)
+tb/              vec_replay_tb.sv, run_vectors.sh (Verilator replay of a vector set);
+                 enc_tb.sv / dec_tb.sv and their run / regression scripts
+syn/             run_yosys.sh: 7-series resource estimate (sv2v + Yosys);
+                 logic_levels.py: histogram of fabric levels between registers
 codes/           saved code + exported RTL tables (qc_code_pkg.sv, schedule.mem, layer_degree.mem,
                  sched_nh64.mem, group_start_nh64.mem, qc_sched_nh64_pkg.sv)
 ```

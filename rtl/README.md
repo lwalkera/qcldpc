@@ -285,7 +285,7 @@ after it has been read. Both FIFOs are optional:
      early termination.
    * **Lockstep:** a slot is released 5 edges before its write group ends, so
      the next read group starts in step with the write engine. Each group's
-     read-to-write latency stays at about 7 clocks, plus any write stall, well
+     read-to-write latency stays at about 11 clocks, plus any write stall, well
      inside the schedule's hazard-free limit (35).
    * **Layer boundaries:** the write engine starts a layer only after early
      termination has processed the previous one. On convergence, read-ahead is
@@ -333,7 +333,7 @@ vectors):
   port (register). Read-to-write latency L is about 11 (the schedule allows
   35).
 
-Next: trimming the control logic, and Vivado for timing.
+Next: Vivado for timing.
 
 ### Register map
 
