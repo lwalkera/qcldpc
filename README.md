@@ -1,7 +1,7 @@
 # qcldpc — QC-LDPC model for a NAND-page codec
 
 C++ reference model for a quasi-cyclic LDPC encoder/decoder targeting one
-large codeword per NAND page (16 KiB user data + 144 B metadata, all ECC-protected, filling an 18 352 B page),
+large codeword per NAND page (16 KiB user data + 144 B metadata, all ECC-protected, filling an 18,352 B page),
 written as the bit-exact golden model for a future, logic-lean SystemVerilog
 implementation.
 
@@ -44,23 +44,23 @@ Parameters: `--info-bytes`, `--cw-bytes` / `--parity-bytes` / `--rate`, `--z`
 
 | | |
 |---|---|
-| info | 132 224 b (16 528 B = 16 384 data + 144 metadata) |
-| parity | 14 592 b (1 824 B) |
-| codeword | 146 816 b (18 352 B = the whole page), rate 0.9006 |
+| info | 132,224 b (16,528 B = 16,384 data + 144 metadata) |
+| parity | 14,592 b (1,824 B) |
+| codeword | 146,816 b (18,352 B = the whole page), rate 0.9006 |
 | z / base matrix | 256 / 57 × 574 (kb = 517, mb = 57), last info block shortened by 128 b |
 | column weights | 4 (info), 3 (one parity column), 2 (dual-diagonal) |
-| row degree | 38–39, 2183 circulants, 558 848 edges |
+| row degree | 38–39, 2,183 circulants, 558,848 edges |
 | girth | 8 (no 4- or 6-cycles; checked by BFS on the lifted graph) |
 | info column shifts | all distinct within a column (`distinct_shifts`; see *Error floor*) |
 
 Parity must be a whole number of z-bit blocks. With 128 B of metadata, the
-1 840 B left over by an 18 352 B page is 57.5 blocks at z = 256. Instead, parity
-is 57 blocks (1 824 B) and the other 16 B become extra metadata (144 B in all),
+1,840 B left over by an 18,352 B page is 57.5 blocks at z = 256. Instead, parity
+is 57 blocks (1,824 B) and the other 16 B become extra metadata (144 B in all),
 so the codeword fills the page and every byte is correctable. z = 128 would fit
-128 B of metadata exactly (115 × 1147) and performed the same in short runs.
+128 B of metadata exactly (115 × 1,147) and performed the same in short runs.
 z = 256 was kept because it has half the layers and circulants and fewer
 pipeline drains: 20.0 k vs 22.6 k cycles per iteration (at Nh = 32) without layer overlap.
-The previous 18 560 B page code is in git history.
+The previous 18,560 B page code is in git history.
 
 If `info_bits` isn't a multiple of z, the tail of the last info block is
 shortened (fixed to 0, not stored, and loaded as +max LLR in the decoder).
@@ -154,7 +154,7 @@ was 22/79 with the channel-matched LUT and 13/100 with the fixed linear LUT
 `7,5,3,1,-1,-3,-5,-7`.
 These are short runs of a few hundred frames, not error-floor data.
 
-For the earlier 18 560 B page code (rate 0.89, 2 048 B parity): 0/120 at 0.008
+For the earlier 18,560 B page code (rate 0.89, 2,048 B parity): 0/120 at 0.008
 and 1/120 at 0.0085. There, offset-1 min-sum gave 1/200 at 0.008 and 20/83 at
 0.0085, which is why normalised 3/4 is the default.
 
@@ -167,7 +167,7 @@ iterations: FER 1.3e-3 and 9.4 iterations, against 9.0e-3 and 11.1 (see
 *Error floor*). **4/8/6 is a valid way to save block RAM:** 83 instead of 87.5
 RAMB36 at Nh = 64 with a hard read, and narrower lanes and rotators, about 12%
 less lane logic. It costs more on soft reads: at 1.67% raw BER the 3-bit soft read had
-no errors in 300 000 frames at 5/9/7, but FER 1.8e-2 at 4/8/6. Use 4/8/6
+no errors in 300,000 frames at 5/9/7, but FER 1.8e-2 at 4/8/6. Use 4/8/6
 only when hard reads matter most. At RBER 0.0065 and below, both had no frame errors in the
 runs so far: 1 M frames per point for 4/8/6, 200 k for 5/9/7. The narrow
 widths only give up margin at the waterfall edge, and a few percent of
@@ -195,15 +195,15 @@ with every configuration decoding the same frames.
   LLRs the way exact belief propagation would, so the LUT is tuned by
   simulation.
 
-**Windows campaign, max 30 iterations,** up to 300 000 frames per point:
+**Windows campaign, max 30 iterations,** up to 300,000 frames per point:
 
 | raw BER | 0.5σ, 15,11,6,2 (previous) | **0.4σ, 15,10,6,2 (default)** | 0.4σ, 15,9,5,2 | 0.35σ, 15,8,5,2 |
 |---|---|---|---|---|
 | 1.94% | 0.85 | 0.52 | 0.54 | 0.49 |
 | 1.88% | 0.25 | 0.069 | 0.073 | 0.059 |
 | 1.83% | 1.1e-2 | **9.4e-4** | 8.8e-4 | 8.9e-4 |
-| 1.77% | 2e-5 (6 / 300 000) | **0 / 300 000** | 0 / 300 000 | 0 / 300 000 |
-| 1.72% | 0 / 300 000 | 0 / 300 000 | 0 / 300 000 | 0 / 300 000 |
+| 1.77% | 2e-5 (6 / 300,000) | **0 / 300,000** | 0 / 300,000 | 0 / 300,000 |
+| 1.72% | 0 / 300,000 | 0 / 300,000 | 0 / 300,000 | 0 / 300,000 |
 | avg iterations at 1.77% | 9.5 | 8.6 | 8.6 | 8.6 |
 
 * **The three tuned configurations are equivalent,** within the ±7% sampling
@@ -237,9 +237,9 @@ the decoder is to them.
 ## Throughput target: 400 Mbit/s (USB 2)
 
 400 Mbit/s of user data is 50 MB/s, or one 16 KiB page every 327.7 µs. One
-iteration takes 2183·G cycles if layers fully overlap, which the optimised
+iteration takes 2,183·G cycles if layers fully overlap, which the optimised
 schedule achieves (see below). If the pipeline drains after every layer, it
-takes 2183·G + 2183 + 57·7 cycles (pipeline latency 8, 1-cycle write-to-read).
+takes 2,183·G + 2,183 + 57·7 cycles (pipeline latency 8, 1-cycle write-to-read).
 The table gives the largest **average** iterations per page that still sustain
 400 Mbit/s (overlapped / drained):
 
@@ -273,7 +273,7 @@ dual-port RAM, picking the cheapest aspect ratio including 512 × 72, and lists
 the parts it fits (`include/qcldpc/fpga.hpp`). The mapping uses two facts about
 the architecture:
 * **APP:** all Nh lanes read and write the same address. The "Nh banks" are
-  one 2296 × 512 b RAM followed by the rotator, not 64 separate RAMs.
+  one 2,296 × 512 b RAM followed by the rotator, not 64 separate RAMs.
 * **C2V records:** they are read and written once per group, at least 38
   cycles apart. They go through a narrow port over 34 beats per group (31
   at 4/8/6): 8 RAMB36 instead of 17 at full width.
@@ -283,19 +283,19 @@ parentheses):
 
 | memory | shape | RAMB36 |
 |---|---|---|
-| APP 2296 × 576 (2296 × 512 at 4/8/6) | 5 × 8 of 512×72 | 40 (37.5) |
-| C2V signs 8732 × 64 | 9 × 2 of 1024×36 | 18 |
+| APP 2,296 × 576 (2,296 × 512 at 4/8/6) | 5 × 8 of 512×72 | 40 (37.5) |
+| C2V signs 8,732 × 64 | 9 × 2 of 1024×36 | 18 |
 | Q FIFO + read hard decision 78 × 640 (78 × 576) | 9 (8) of 512×72 | 9 (8) |
 | C2V records (time-multiplexed) | 8 of 4096×9, 34 beats (7 of 1024×36, 31 beats) | 8 (7) |
-| input FIFO, one page of read patterns: 2294 × 66 (6882 × 66 for a soft page) | 5 (14) of 512×72 | 5 / 14 |
-| output FIFO, one decoded page + status: 2067 × 65 | 5 of 512×72 | 5 |
-| schedule ROM 2183 × 19 | | 2.5 |
+| input FIFO, one page of read patterns: 2,294 × 66 (6,882 × 66 for a soft page) | 5 (14) of 512×72 | 5 / 14 |
+| output FIFO, one decoded page + status: 2,067 × 65 | 5 of 512×72 | 5 |
+| schedule ROM 2,183 × 19 | | 2.5 |
 | **total, 5/9/7 (4/8/6)** | | **87.5 / 96.5 (83 / 92)** |
 
 The page FIFOs are the RTL's input and output buffers (`rtl/README.md`). The
 second figure in each pair sizes the input FIFO for a whole 3-bit soft page;
 the RTL default holds one hard-read page, which serves both modes (a soft page
-just overlaps less of its load with decoding). Both FIFOs are just over 2 048
+just overlaps less of its load with decoding). Both FIFOs are just over 2,048
 deep, so each tiles as 5 RAMB36 here; Vivado may pack them into 4.5.
 At 5/9/7, Nh = 32 needs 78.5 / 87.5 and Nh = 128 needs 104.5 / 113.5. At
 4/8/6 the figures are 77 / 86 and 97 / 106.
@@ -319,7 +319,7 @@ output pass, and the chain-fix and early-termination control.
 subtract, saturate, 5-bit min compare, 4:1-mux rotator stages. 200 MHz is a
 realistic target on Kintex-7 (all grades) and Artix-7 -2/-3. On Artix-7 -1,
 plan for about 150–180 MHz. That is an engineering estimate until the RTL
-goes through Vivado (Yosys gives no timing). Iteration budget per page at 400 Mbit/s (8732 cycles/iteration at
+goes through Vivado (Yosys gives no timing). Iteration budget per page at 400 Mbit/s (8,732 cycles/iteration at
 Nh = 64), and the RBER where the measured cost reaches it:
 
 | clock | Nh = 64 budget | 400 Mbit/s up to RBER | Nh = 128 budget |
@@ -328,8 +328,8 @@ Nh = 64), and the RBER where the measured cost reaches it:
 | 180 MHz | 6.8 | ≈ 0.0066 | 13.5 |
 | 200 MHz | 7.5 | ≈ 0.0069 | 15.0 |
 
-These budgets assume the ideal 8 732 clocks per iteration and no time outside
-decoding. The RTL measures about 9 200 per iteration and spends 2 303 clocks
+These budgets assume the ideal 8,732 clocks per iteration and no time outside
+decoding. The RTL measures about 9,200 per iteration and spends 2,303 clocks
 per page on the combined output/load pass, so its budget at 200 MHz is about
 6.9 iterations. With the 5/9/7 costs (*Error floor*) that is 400 Mbit/s up to
 RBER ≈ 0.68%, against ≈ 0.71% for the ideal pipeline (≈ 0.65% at 180 MHz,
@@ -401,7 +401,7 @@ a = 7: 1 failure at a = 7, 3 at a = 8. These are an info bit plus
 parity-chain pieces, which the fix deliberately leaves alone. Their
 contribution is about p⁷ × (count), roughly 1e-12 at RBER 0.007.
 
-**Deep Monte-Carlo (Windows campaign, 1 000 000 frames at RBER 0.007, max 20
+**Deep Monte-Carlo (Windows campaign, 1,000,000 frames at RBER 0.007, max 20
 iterations, no chain fix):** 21 frames had data errors (FER 2.1e-5) and none
 were undetected. Another 8 had correct data but never satisfied every check.
 `qcldpc replay` of all 29 frames (they regenerate bit-identically from the
@@ -431,7 +431,7 @@ still failing at 20 use the extra ten.
 
 | hard read 4/8/6 | RBER 0.0065 | 0.006 | 0.0055 |
 |---|---|---|---|
-| frames | 1 000 000 | 1 000 000 | 1 000 000 |
+| frames | 1,000,000 | 1,000,000 | 1,000,000 |
 | failures of any kind | 0 | 0 | 0 |
 | avg iterations | 6.39 | 5.46 | 4.79 |
 
@@ -452,7 +452,7 @@ had 1 failure at 0.007.
 3-bit soft read (fixed linear LUT): FER 1.8e-2 at raw BER 1.67% (4.0 dB), and 0
 in 200 k frames at 1.57%, 1.48% and 1.38%.
 
-Parity chains, 20 000 frames per k: without the fix, P(fail | 3) = 5e-5,
+Parity chains, 20,000 frames per k: without the fix, P(fail | 3) = 5e-5,
 P(fail | 4) = 1.6–2.6%, and P(fail | k ≥ 5) = 1. The floor would be
 1.1e-7 / 3.1e-7 / 7.1e-7 at RBER 0.004 / 0.005 / 0.006. With the fix, 3
 failures remained in 360 k planted frames, an estimate ≤ 5e-12.
@@ -463,7 +463,7 @@ at a = 7 and 11 at a = 8. Almost all were the same structure: **info column
 rows (8, j−42) and (13, j−42), the ends of a 5-bit parity chain, so bit plus
 chain is a (6, 2) trapping set. 11 info columns repeat a shift; 455 has the
 shortest chain. Importance sampling of 455 at RBER 0.006 (k of its 6 bits
-wrong plus noise): 0/1500 failures for k ≤ 4, 3/1500 for k = 5, 86/1500 for
+wrong plus noise): 0/1,500 failures for k ≤ 4, 3/1,500 for k = 5, 86/1,500 for
 k = 6, so about 2e-11 in all. It's negligible, but the construction can
 forbid repeated shifts within a column at no cost.
 
@@ -481,13 +481,13 @@ chain fix):**
 * **Hard read, 5/9/7 (default):** 0 failures in 10⁶ frames at RBER 0.60% and
   0.65%, 1 in 10⁶ at 0.70%, and FER 1.2e-3 at 0.75% (9.41 iterations). That
   matches the previous code.
-* **Hard read, 4/8/6:** 1 in 300 000 at 0.70%, and 9.0e-3 at 0.75%.
+* **Hard read, 4/8/6:** 1 in 300,000 at 0.70%, and 9.0e-3 at 0.75%.
 * **Only failure at 0.70%:** frame 237932, the same frame at both widths. It
-  is a waterfall frame with 1 162 raw errors, about 4σ high, stalled near
+  is a waterfall frame with 1,162 raw errors, about 4σ high, stalled near
   800 codeword errors.
 * **3-bit soft read, 5/9/7, LUT 15,11,6,2, 0.5σ thresholds (since retuned,
-  see *Soft read*):** 0 in 300 000 at 1.48%, 1.57% and
-  1.67% raw BER. A short local run found 0 in 1 500 at 1.77% and FER 0.21 at
+  see *Soft read*):** 0 in 300,000 at 1.48%, 1.57% and
+  1.67% raw BER. A short local run found 0 in 1,500 at 1.77% and FER 0.21 at
   1.88%. At 4/8/6 the same soft read failed 1.8% of frames at 1.67%, so the
   wider widths matter far more for soft reads.
 * **`tsearch`, 8 trials per column:** nothing fails below a = 8 (3 at a = 8,
@@ -547,10 +547,10 @@ layered decoding implies. Default code, L = 8, W = 1, Q = 2:
 
 | Nh | ideal | layers drained | natural order, overlapped (stale reads without stall logic) | optimised |
 |---|---|---|---|---|
-| 32 | 17 464 | 20 046 | 17 540 | 17 464 |
-| 64 | 8 732 | 11 314 | 8 856 (15/iteration) | **8 732** |
-| 128 | 4 366 | 6 948 | 4 588 | 4 366 |
-| 256 | 2 183 | 4 765 | 2 695 | 2 184 |
+| 32 | 17,464 | 20,046 | 17,540 | 17,464 |
+| 64 | 8,732 | 11,314 | 8,856 (15/iteration) | **8,732** |
+| 128 | 4,366 | 6,948 | 4,588 | 4,366 |
+| 256 | 2,183 | 4,765 | 2,695 | 2,184 |
 
 The optimiser is deterministic and takes under a second for Nh ≤ 128:
 1. **Edge order:** each layer writes columns the next layer reads first, and

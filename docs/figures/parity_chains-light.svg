@@ -642,7 +642,7 @@ z
      </g>
     </g>
     <g id="text_18">
-     <text style="fill: #52514e; font: 10px 'system-ui', 'Segoe UI', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: start" x="281.040937" y="303.700761" transform="rotate(-0 281.040937 303.700761)">0 failures in 20 000: 95% upper bound</text>
+     <text style="fill: #52514e; font: 10px 'system-ui', 'Segoe UI', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: start" x="281.040937" y="303.700761" transform="rotate(-0 281.040937 303.700761)">0 failures in 20,000: 95% upper bound</text>
     </g>
    </g>
   </g>

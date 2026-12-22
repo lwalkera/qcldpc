@@ -102,17 +102,17 @@ def fig_correctability(t, mode):
     fig, ax = frame(t, "Frame error rate vs raw bit error rate", "raw bit error rate (%)", "frame error rate",
                     h=5.0)
     log_axis(ax, 1e-8, 1)
-    # Hard read, 4/8/6, max 30, chain fix. Current code: 0.75% 201/22 226,
+    # Hard read, 4/8/6, max 30, chain fix. Current code: 0.75% 201/22,226,
     # 0.70% 1/300 000. Previous code (statistically equivalent): 0 in 1e6 at
     # 0.55/0.60/0.65%.
     series(ax, t, 0, [0.70, 0.75], [3.33e-6, 9.04e-3], [(0.55, 3e-6), (0.60, 3e-6), (0.65, 3e-6)],
            "hard read, 4/8/6 widths")
-    # Hard read, 5/9/7 (default), current code: 0.75% 200/173 217, 0.70%
+    # Hard read, 5/9/7 (default), current code: 0.75% 200/173,217, 0.70%
     # 1/1e6, 0 in 1e6 at 0.60/0.65%.
     series(ax, t, 1, [0.70, 0.75], [1e-6, 1.155e-3], [(0.60, 3e-6), (0.65, 3e-6)], "hard read, 5/9/7 widths (default)")
     # 3-bit soft read, 5/9/7, default thresholds 0.4 sigma and LUT 15,10,6,2,
-    # max 30 (soft campaign): 1.94% 206/394, 1.88% 202/2 922, 1.83% 200/212 454,
-    # 0 in 300 000 at 1.77% and 1.72%.
+    # max 30 (soft campaign): 1.94% 206/394, 1.88% 202/2,922, 1.83% 200/212,454,
+    # 0 in 300,000 at 1.77% and 1.72%.
     series(ax, t, 2, [1.83, 1.88, 1.94], [9.41e-4, 6.91e-2, 0.523], [(1.72, 1e-5), (1.77, 1e-5)],
            "3-bit soft read, 5/9/7 (default settings)")
     # Parity-chain floor estimate without the post-processing (importance sampling).
@@ -138,7 +138,7 @@ def fig_soft(t, mode):
     # The default is drawn last so it stays on top where the tuned curves coincide.
     series(ax, t, 0, x, [9.41e-4, 6.91e-2, 0.523], [(1.72, 1e-5), (1.77, 1e-5)], "0.4σ, 15,10,6,2 (default)")
     ax.plot([], [], linestyle="none", marker="v", markersize=8, markerfacecolor="none",
-            markeredgecolor=t["muted"], markeredgewidth=2, label="0 errors in 300 000: 95% upper bound")
+            markeredgecolor=t["muted"], markeredgewidth=2, label="0 errors in 300,000: 95% upper bound")
     ax.set_xlim(1.69, 1.97)
     legend(ax, t, below=True)
     save(fig, "soft_read", mode)
@@ -198,7 +198,7 @@ def fig_chains(t, mode):
     series(ax, t, 0, [5, 7], [5e-5, 1e-4], [(3, 1.5e-4), (4, 1.5e-4), (6, 1.5e-4), (8, 1.5e-4)],
            "with chain fix (default)")
     ax.plot([], [], linestyle="none", marker="v", markersize=8, markerfacecolor="none",
-            markeredgecolor=t["muted"], markeredgewidth=2, label="0 failures in 20 000: 95% upper bound")
+            markeredgecolor=t["muted"], markeredgewidth=2, label="0 failures in 20,000: 95% upper bound")
     legend(ax, t, below=True)
     save(fig, "parity_chains", mode)
 

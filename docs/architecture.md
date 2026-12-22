@@ -31,15 +31,15 @@ in the table beside it.
 ```mermaid
 flowchart LR
     host["USB 2 host<br/>400 Mbit/s target"] <--> ctl["controller<br/>(page buffering)"]
-    ctl -- "16 528 B per page<br/>(16 384 data + 144 metadata)" --> enc["QC-LDPC encoder"]
-    enc -- "18 352 B codeword<br/>= one page" --> nand[("NAND flash<br/>18 352 B page")]
+    ctl -- "16,528 B per page<br/>(16,384 data + 144 metadata)" --> enc["QC-LDPC encoder"]
+    enc -- "18,352 B codeword<br/>= one page" --> nand[("NAND flash<br/>18,352 B page")]
     nand -- "hard read: 1 bit per bit<br/>soft re-read: 3 bits per bit" --> dec["QC-LDPC decoder"]
-    dec -- "16 528 B + status<br/>(converged / failed)" --> ctl
+    dec -- "16,528 B + status<br/>(converged / failed)" --> ctl
     dec -. "failed: request soft re-read" .-> ctl
 ```
 
-* **One codeword per page.** The whole 18 352 B page is one codeword:
-  16 384 B user data, 144 B metadata, 1 824 B parity. All of it, metadata
+* **One codeword per page.** The whole 18,352 B page is one codeword:
+  16,384 B user data, 144 B metadata, 1,824 B parity. All of it, metadata
   included, is protected.
 * **Hard read first, soft read on failure.** The decoder takes a 1-bit hard
   read or a 3-bit soft read through the same input LUT. A decode that fails
@@ -58,10 +58,10 @@ flowchart LR
 |---|---|
 | Circulant size z | 256 |
 | Base matrix | 57 × 574 (kb = 517 info, mb = 57 parity block columns) |
-| Info | 132 224 b = 16 528 B (the last info block is shortened by 128 b: fixed 0, not stored) |
-| Parity | 14 592 b = 1 824 B |
-| Codeword (transmitted) | 146 816 b = 18 352 B, rate 0.9006 |
-| Circulants / edges | 2 183 / 558 848 |
+| Info | 132,224 b = 16,528 B (the last info block is shortened by 128 b: fixed 0, not stored) |
+| Parity | 14,592 b = 1,824 B |
+| Codeword (transmitted) | 146,816 b = 18,352 B, rate 0.9006 |
+| Circulants / edges | 2,183 / 558,848 |
 | Row degree | 38–39 |
 | Column weight | 4 (info), 3 (parity column kb), 2 (parity columns kb+1 … kb+56) |
 | Girth | 8 (no 4- or 6-cycles in the lifted graph; checked by BFS) |
@@ -95,7 +95,7 @@ codeword made of one or two info bits plus parity-chain segments. These are
 the cheapest structures a dual-diagonal code admits, so every codeword has at
 least three info bits.
 
-**Why this size.** The 1 840 B left in the page after 128 B of metadata is
+**Why this size.** The 1,840 B left in the page after 128 B of metadata is
 57.5 blocks at z = 256. Parity is therefore 57 blocks, and the other 16 B
 became metadata (144 B in total), so the codeword exactly fills the page.
 z = 128 would fit exactly with 128 B of metadata and performed the same in
@@ -151,9 +151,9 @@ flowchart LR
 * **λ storage:** 57 × 256 b = 14.6 kbit, stored banked like the decoder's
   APP memory as 228 × 64 b: one RAMB36. Its width sets the rotator width.
 * **Cost:** 517 columns × 4 read-modify-writes of G = 4 words each: about
-  8 300 clocks, measured 8 898 per page with the parity phase, 44 µs at
+  8,300 clocks, measured 8,898 per page with the parity phase, 44 µs at
   200 MHz against the 328 µs budget of 400 Mbit/s. A 256-bit engine (one
-  clock per read-modify-write) took 2 414 clocks but twice the logic
+  clock per read-modify-write) took 2,414 clocks but twice the logic
   (5.9 k against 3.3 k LUTs in Yosys).
 * **Why not a shift-register (LFSR-style) encoder:** it would work from the
   generator matrix, whose parity part is 517 × 57 dense circulants, about
@@ -184,10 +184,10 @@ flowchart TB
         ib --> lut["LLR LUT<br/>2 or 8 × 5 b CSRs"]
     end
     subgraph MEM["APP memory"]
-        app[("APP RAM, simple dual-port<br/>2 296 words × 64 banks × 9 b<br/>(one 576-bit word per address)")]
+        app[("APP RAM, simple dual-port<br/>2,296 words × 64 banks × 9 b<br/>(one 576-bit word per address)")]
     end
     subgraph CTL["control"]
-        sch[("schedule ROM<br/>2 183 × {last, col, shift}<br/>+ group_start per layer")]
+        sch[("schedule ROM<br/>2,183 × {last, col, shift}<br/>+ group_start per layer")]
         agen["address / rotation<br/>u = (g+s) mod z<br/>addr = col·G + u mod G<br/>rot = u div G"]
         et["early termination<br/>57 verified flags<br/>+ read-only check FSM"]
         cf["chain-fix FSM<br/>(after a failed decode)"]
@@ -200,8 +200,8 @@ flowchart TB
         rotr --> cnu --> rotw
     end
     subgraph C2V["check-node state"]
-        rec[("C2V records<br/>14 592 rows × 19 b<br/>(min1, min2, idx, sign-prod)")]
-        sgn[("C2V signs<br/>558 848 × 1 b")]
+        rec[("C2V records<br/>14,592 rows × 19 b<br/>(min1, min2, idx, sign-prod)")]
+        sgn[("C2V signs<br/>558,848 × 1 b")]
         qf[("Q FIFO, 2 groups<br/>39 × 64 × (9+1) b")]
     end
     lut -- "page load" --> app
@@ -215,7 +215,7 @@ flowchart TB
     cnu -- "row parity, sign flips" --> et
     et -- "stop / check pass" --> agen
     cf <--> app
-    app -- "APP signs" --> ob[("output FIFO<br/>16 528 B + status")]
+    app -- "APP signs" --> ob[("output FIFO<br/>16,528 B + status")]
 ```
 
 ### 4.2 Memory organisation
@@ -224,7 +224,7 @@ flowchart TB
   address c·G + (j mod G). For circulant (c, s), group g:
   u = (g + s) mod z, address = c·G + (u mod G), rotation = ⌊u/G⌋. **Every lane
   reads the same address,** and lane t takes bank (rot + t) mod Nh. So the 64
-  "banks" are one 2 296 × 576 b simple dual-port RAM followed by a 64-way,
+  "banks" are one 2,296 × 576 b simple dual-port RAM followed by a 64-way,
   9-bit rotator, not 64 separate RAMs. Because z and Nh are powers of two,
   address and rotation are plain bit slices. The same arrangement serves both
   the decoder's write-back and the page load.
@@ -233,7 +233,7 @@ flowchart TB
   group's 64 records are read once at group start and written once at
   commit, at least 38 clocks apart. That allows a narrow port time-shared
   over 34 beats: 8 RAMB36 instead of 17 at full width.
-* **C2V signs.** One bit per edge (558 848 b). Each is read when its edge is
+* **C2V signs.** One bit per edge (558,848 b). Each is read when its edge is
   read and rewritten with the new sign straight away. The write-back phase
   takes the new sign from Q's sign in the Q FIFO, so it never reads this RAM.
 * **Q FIFO.** Two groups in flight: 39 edges × 64 lanes × (9 b Q + 1 b
@@ -277,7 +277,7 @@ All saturation is symmetric, ±(2^(b−1) − 1).
   1 clock earlier. Two Q buffers.
 * **Hazard-free:** the optimiser puts columns that the next layer reads first
   in the write order, and reads columns the previous layer wrote last. At
-  Nh = 64, layers overlap with **zero stalls: 8 732 clocks per iteration,
+  Nh = 64, layers overlap with **zero stalls: 8,732 clocks per iteration,
   the ideal.** The schedule stays hazard-free for any pipeline latency
   L ≤ 35, so the RTL needs no hazard or stall logic; it asserts
   `L ≤ MAX_HAZARD_FREE_LATENCY`. An independent trace checker confirms that
@@ -289,11 +289,11 @@ All saturation is symmetric, ±(2^(b−1) − 1).
   register, and so does the APP write port, so L is about 11. The write
   engine waits for early termination at each layer boundary (about 6 clocks;
   longer for a check pass). The lockstep makes the read side absorb that
-  stall instead of stretching L. Measured: about 9 200–9 300 clocks per
+  stall instead of stretching L. Measured: about 9,200–9,300 clocks per
   iteration, 5–7% above the ideal. A simulation-only monitor checks every phase-1 read against the
   words with pending writes.
 * **Drain cost avoided:** draining after every layer would cost
-  11 314 clocks per iteration, 30% more.
+  11,314 clocks per iteration, 30% more.
 
 ### 4.5 Early termination (exact): `flags + check`
 
@@ -397,7 +397,7 @@ That fits an **XC7A100T or XC7K70T** (135 RAMB36) at 65% / 71%. An XC7A75T
 (105) holds the decoder at 83% / 92%, which is tight next to the NAND and
 USB logic and the encoder. The FIFOs are the RTL's page buffers (section
 5.3). The RTL default holds one hard-read page, which serves soft reads too.
-Each FIFO is just over 2 048 deep, so it tiles as 5 RAMB36 here; Vivado may
+Each FIFO is just over 2,048 deep, so it tiles as 5 RAMB36 here; Vivado may
 pack it into 4.5. Without them (depth 0, a DMA engine buffering in external
 memory) the decoder needs 77.5 RAMB36.
 
@@ -405,21 +405,21 @@ memory) the decoder needs 77.5 RAMB36.
 
 | Part of the decoder | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
 |---|---|---|---|---|
-| 64 lanes (141 LUTs, 69 FFs each) | 9 024 | – | 4 416 | – |
-| core outside the lanes | 21 307 | 16 | 12 064 | 78.5 |
-| top: registers, debug counters, page FIFOs | ≈ 1 110 | – | ≈ 1 030 | 10 |
-| **decoder** | **≈ 31 400** | **16** | **≈ 17 500** | **88.5** |
-| encoder | 3 292 | 44 | 2 298 | 3 |
+| 64 lanes (141 LUTs, 69 FFs each) | 9,024 | – | 4,416 | – |
+| core outside the lanes | 21,307 | 16 | 12,064 | 78.5 |
+| top: registers, debug counters, page FIFOs | ≈ 1,110 | – | ≈ 1,030 | 10 |
+| **decoder** | **≈ 31,400** | **16** | **≈ 17,500** | **88.5** |
+| encoder | 3,292 | 44 | 2,298 | 3 |
 
 * **Where the core's logic goes:** the two lane rotators are about 6.9 k LUTs
   (6 stages × 576 2:1 muxes each, mapped stage by stage). The C2V records in
-  flight take 4 × 1 216 flip-flops (prefetch, current, two write slots) and
+  flight take 4 × 1,216 flip-flops (prefetch, current, two write slots) and
   about 1.2 k LUTs of slot select. Two-way selects are written as explicit
   `?:`, shifts in whole units, and counters at their real width: written
   generically, Yosys built shifters for them (3.4 k LUTs more). Loader, output pass, early termination and
   chain fix make up most of the rest.
-* **C2V records:** the 228 × 1 216 b record RAM goes through the
-  time-multiplexed narrow port of section 4.2: 7 752 × 36 b, 8 RAMB36. A
+* **C2V records:** the 228 × 1,216 b record RAM goes through the
+  time-multiplexed narrow port of section 4.2: 7,752 × 36 b, 8 RAMB36. A
   group's record is prefetched in 34 beats while the previous group is read,
   and committed in 34 beats during its own write-back; every group lasts at
   least 38 clocks, so this costs no throughput (one 35-clock prefetch per
@@ -438,11 +438,11 @@ memory) the decoder needs 77.5 RAMB36.
 </picture>
 
 400 Mbit/s of user data is one 16 KiB page every 327.7 µs. One iteration is
-8 732 clocks at Nh = 64. The measured average cost below includes the
+8,732 clocks at Nh = 64. The measured average cost below includes the
 early-termination check passes. Two sources:
 * **4/8/6 row:** measured at max 20 iterations, on the previous code.
 * **5/9/7 row (default):** the confirmation campaign on the current code, at
-  max 30 iterations and 10⁶ frames per point; 173 217 frames at 0.75%.
+  max 30 iterations and 10⁶ frames per point; 173,217 frames at 0.75%.
 
 | Raw BER | 0.05% | 0.1% | 0.2% | 0.3% | 0.4% | 0.5% | 0.6% | 0.65% | 0.7% | 0.75% |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -455,8 +455,8 @@ early-termination check passes. Two sources:
 | 180 MHz | 6.8 | ≈ 0.68% | ≈ 0.66% |
 | 200 MHz | 7.5 | ≈ 0.71% | ≈ 0.69% |
 
-**In the RTL** an iteration takes about 9 200 clocks rather than 8 732
-(section 4.4), and each page spends 2 303 clocks outside decoding on the
+**In the RTL** an iteration takes about 9,200 clocks rather than 8,732
+(section 4.4), and each page spends 2,303 clocks outside decoding on the
 combined output/load pass (section 5.3). At 200 MHz that leaves a budget of
 about 6.9 iterations: 400 Mbit/s up to RBER ≈ 0.68% at 5/9/7, against ≈ 0.71%
 for the ideal pipeline. At 180 MHz it is ≈ 0.65%, at 150 MHz ≈ 0.59%.
@@ -487,7 +487,7 @@ sequenceDiagram
   decisions from the APP RAM column by column (read port) while it writes
   page n+1's LLRs (write port). A column holding info bits is written only
   after it has been read, so both run at one APP word per clock: G words per
-  block column, 2 296 clocks for the whole page, measured 2 303.
+  block column, 2,296 clocks for the whole page, measured 2 303.
 * **Page FIFOs in front and behind.** With one page of buffering on each side,
   the source can deliver page n+1 while page n decodes, and the sink can take
   page n while page n+1 decodes. Neither stream needs to keep up with the
@@ -522,14 +522,14 @@ Current code (distinct shifts), max 30 iterations, chain fix:
 |---|---|---|---|---|
 | **hard, 5/9/7 (default)** | 0.60%, 0.65% | 10⁶ each | 0 | < 3e-6 |
 | **hard, 5/9/7 (default)** | 0.70% | 10⁶ | 1 | 1e-6 |
-| **hard, 5/9/7 (default)** | 0.75% | 173 217 | 200 | 1.2e-3 |
-| hard, 4/8/6 | 0.70% | 300 000 | 1 | 3.3e-6 |
-| hard, 4/8/6 | 0.75% | 22 226 | 201 | 9.0e-3 |
-| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.72%, 1.77% | 300 000 each | 0 | < 1e-5 |
-| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.83% | 212 454 | 200 | 9.4e-4 |
-| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.88% | 2 922 | 202 | 6.9e-2 |
-| 3-bit soft, 5/9/7, 0.5σ, 15,11,6,2 (previous) | 1.48%, 1.57%, 1.67% | 300 000 each | 0 | < 1e-5 |
-| 3-bit soft, 5/9/7, 0.5σ, 15,11,6,2 (previous) | 1.77% / 1.83% | 300 000 / 18 342 | 6 / 200 | 2e-5 / 1.1e-2 |
+| **hard, 5/9/7 (default)** | 0.75% | 173,217 | 200 | 1.2e-3 |
+| hard, 4/8/6 | 0.70% | 300,000 | 1 | 3.3e-6 |
+| hard, 4/8/6 | 0.75% | 22,226 | 201 | 9.0e-3 |
+| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.72%, 1.77% | 300,000 each | 0 | < 1e-5 |
+| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.83% | 212,454 | 200 | 9.4e-4 |
+| **3-bit soft, 5/9/7, default (0.4σ, 15,10,6,2), max 30** | 1.88% | 2,922 | 202 | 6.9e-2 |
+| 3-bit soft, 5/9/7, 0.5σ, 15,11,6,2 (previous) | 1.48%, 1.57%, 1.67% | 300,000 each | 0 | < 1e-5 |
+| 3-bit soft, 5/9/7, 0.5σ, 15,11,6,2 (previous) | 1.77% / 1.83% | 300,000 / 18,342 | 6 / 200 | 2e-5 / 1.1e-2 |
 
 Previous code (c078fa0), same settings unless noted:
 
@@ -537,15 +537,15 @@ Previous code (c078fa0), same settings unless noted:
 |---|---|---|---|---|
 | hard, 4/8/6 | 0.55%, 0.60%, 0.65% | 10⁶ each | 0 | < 3e-6 |
 | hard, 4/8/6 | 0.70% | 10⁶ | 4 (replayed from the max-20 run) | 4e-6 |
-| hard, 5/9/7 | 0.75% | 150 691 | 201 | 1.3e-3 |
-| float, α = 0.8 | 0.70% / 0.75% | 200 000 / 49 887 | 1 / 200 | 5e-6 / 4.0e-3 |
-| 3-bit soft, 4/8/6, fixed LUT 7,5,3,1 | 1.38%, 1.48%, 1.57% | 200 000 each | 0 | < 1.5e-5 |
-| 3-bit soft, 4/8/6, fixed LUT 7,5,3,1 | 1.67% | 11 367 | 200 | 1.8e-2 |
+| hard, 5/9/7 | 0.75% | 150,691 | 201 | 1.3e-3 |
+| float, α = 0.8 | 0.70% / 0.75% | 200,000 / 49,887 | 1 / 200 | 5e-6 / 4.0e-3 |
+| 3-bit soft, 4/8/6, fixed LUT 7,5,3,1 | 1.38%, 1.48%, 1.57% | 200,000 each | 0 | < 1.5e-5 |
+| 3-bit soft, 4/8/6, fixed LUT 7,5,3,1 | 1.67% | 11,367 | 200 | 1.8e-2 |
 
 * **Steep waterfall:** with the default 5/9/7 widths, a hard read goes from no
   errors in 10⁶ frames at 0.65% to 1 in 10⁶ at 0.70% and 1.2e-3 at 0.75%.
 * **Soft read reaches about 2.6× further:** with the default settings, a
-  3-bit soft read had no errors in 300 000 frames up to 1.77% raw BER, and
+  3-bit soft read had no errors in 300,000 frames up to 1.77% raw BER, and
   FER 9.4e-4 at 1.83% with max 30 iterations. That falls to 4.0e-4 at the
   soft default of 50 (section 6.6).
 * **5/9/7 matters even more for soft reads:** the 5-bit LUT resolves the soft
@@ -556,7 +556,7 @@ Previous code (c078fa0), same settings unless noted:
 * **The current code matches the previous one:** 1.2e-3 against 1.3e-3 at
   0.75%, both at 9.41 iterations. Only the distinct-shift rule changed.
 * **The only failure at 0.70% is a waterfall frame:** frame 237932 fails at
-  both widths. It has 1 162 raw errors, about 4σ above the mean, and stalls
+  both widths. It has 1,162 raw errors, about 4σ above the mean, and stalls
   near 800 codeword errors. It is not a trapping set.
 
 ### 6.2 Early termination cost
@@ -588,7 +588,7 @@ checks unsatisfied: a (k, 2) trapping set.
   channel also says keep.
 
 Plain min-sum can't leave that state. Importance sampling (k chain bits
-planted plus BSC noise, 20 000 frames per k and RBER, `qcldpc chains`):
+planted plus BSC noise, 20,000 frames per k and RBER, `qcldpc chains`):
 
 | k | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|
@@ -616,8 +616,8 @@ checks b. It decodes each (a, b) cluster as the only errors:
 | Cluster size a | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|
 | previous code, no fix (574 clusters) | 56 | 56 | 59 | 87 | 473 | 573 |
-| previous code, fix (1 148 clusters) | 0 | 0 | 1 | 3 | 124 | 781 |
-| current code, fix (4 592 clusters) | 0 | 0 | 0 | 3 | 17 | 2 581 |
+| previous code, fix (1,148 clusters) | 0 | 0 | 1 | 3 | 124 | 781 |
+| current code, fix (4,592 clusters) | 0 | 0 | 0 | 3 | 17 | 2,581 |
 
 * **Previous code, no fix:** the 56 failures at a = 5–6 are the parity
   chains.
@@ -679,7 +679,7 @@ each level to an LLR. Both matter a lot, and they interact.
   linear one. Normalised min-sum doesn't use LLRs the way exact belief
   propagation would.
 
-**Windows campaign** (max 30 iterations, up to 300 000 frames per point, the
+**Windows campaign** (max 30 iterations, up to 300,000 frames per point, the
 same frames for every configuration):
 
 | Raw BER | 0.5σ, 15,11,6,2 (previous) | **0.4σ, 15,10,6,2 (default)** | 0.4σ, 15,9,5,2 | 0.35σ, 15,8,5,2 |
@@ -687,8 +687,8 @@ same frames for every configuration):
 | 1.94% | 0.85 | 0.52 | 0.54 | 0.49 |
 | 1.88% | 0.25 | 0.069 | 0.073 | 0.059 |
 | 1.83% | 1.1e-2 | **9.4e-4** | 8.8e-4 | 8.9e-4 |
-| 1.77% | 2e-5 | **0 / 300 000** | 0 / 300 000 | 0 / 300 000 |
-| 1.72% | 0 / 300 000 | 0 / 300 000 | 0 / 300 000 | 0 / 300 000 |
+| 1.77% | 2e-5 | **0 / 300,000** | 0 / 300,000 | 0 / 300,000 |
+| 1.72% | 0 / 300,000 | 0 / 300,000 | 0 / 300,000 | 0 / 300,000 |
 | avg iterations at 1.77% | 9.5 | 8.6 | 8.6 | 8.6 |
 
 * **The three tuned settings are equivalent,** within about ±7% sampling
@@ -743,7 +743,7 @@ The contract has six parts:
 
 | # | Assumption | Basis / where it matters |
 |---|---|---|
-| A1 | Page = 18 352 B, one codeword, 16 384 B data + 144 B metadata | User requirement. Code size, rate. |
+| A1 | Page = 18,352 B, one codeword, 16,384 B data + 144 B metadata | User requirement. Code size, rate. |
 | A2 | Hard read is the normal path; soft read (3 bits per bit) is a retry | NAND practice. Throughput is sized for hard reads. |
 | A3 | Hard-read errors are symmetric and independent (BSC) | Real NAND errors are asymmetric (0→1 vs 1→0) and data/position dependent. The LUT can take asymmetric values, but no asymmetric channel has been simulated. |
 | A4 | Soft reads behave like 8-level quantised AWGN at 0.4σ threshold spacing | A proxy for cell-voltage distributions. Results are very sensitive to spacing and LUT (section 6.6), so real read-threshold placement and LUT values must be calibrated together, per device and lifetime. |
@@ -763,14 +763,14 @@ The contract has six parts:
 
 | Decision | Chosen | Alternatives | Why |
 |---|---|---|---|
-| Codeword size | One codeword per 18 352 B page | 2–4 smaller codewords per page | A long code gives the steepest waterfall and the most correctable raw BER per parity byte. Costs a large APP memory and per-page latency. |
+| Codeword size | One codeword per 18,352 B page | 2–4 smaller codewords per page | A long code gives the steepest waterfall and the most correctable raw BER per parity byte. Costs a large APP memory and per-page latency. |
 | Circulant size | z = 256, 57 parity blocks, 144 B metadata | z = 128, 115 blocks, 128 B metadata (exact fit) | Half the layers and circulants, a shorter pipeline drain, power-of-two banking. Same measured performance. |
 | Parity structure | Dual-diagonal (staircase) + chain-fix post-processing | Weight-3 parity columns (no chains) with a Richardson–Urbanke encoder | The staircase keeps the encoder a streaming accumulator. Its absorbing chains are removed by an exact post-processor that runs only on failure. |
 | Info construction | Greedy, girth 8, distinct shifts per column | PEG or random; allowing repeated shifts | Removes all 4- and 6-cycles and the info-bit + chain trapping sets at no cost. |
 | Decoding algorithm | Layered normalised min-sum, 3/4 | Offset min-sum; sum-product; flooding | Layered decoding needs fewer iterations than flooding (standard result; flooding isn't modelled here). Normalised beat offset-1 by about 0.0005 RBER. Min-sum is cheap in logic. |
 | Parallelism | Nh = 64 lanes, edge-serial | Nh = 32 (too slow), 128 (more RAM width and logic) | Meets 400 Mbit/s at 200 MHz to RBER ≈ 0.69%. 128 only if the clock is ≈ 150 MHz; it adds about 9 k LUTs of lanes and doubles the rotators. |
 | APP memory | One wide SDP RAM + Nh-wide rotator | z-wide rotator; 64 separate bank RAMs | A 64-way rotator instead of 256-way, and fewer RAMB36 (40 vs 64). |
-| C2V storage | Compressed records + 1 sign bit per edge, narrow time-shared port | Full messages per edge (7 b × 558 848 = 3.9 Mbit) | 836 kbit, about 4.7× less. The narrow port saves 9 RAMB36. |
+| C2V storage | Compressed records + 1 sign bit per edge, narrow time-shared port | Full messages per edge (7 b × 558,848 = 3.9 Mbit) | 836 kbit, about 4.7× less. The narrow port saves 9 RAMB36. |
 | LLR widths | 5/9/7 | 4/8/6 (−4.5 RAMB36, about −12% lane logic) | Hard read: about 7× lower FER and 15% fewer iterations at the waterfall edge. 3-bit soft read: no errors in 300 k at 1.67% raw BER, against FER 1.8e-2 at 4/8/6. 4/8/6 is a valid option when block RAM is tight and only hard reads matter. |
 | Pipeline hazards | Static hazard-free schedule | Hazard scoreboard with stalls; drain each layer | Zero stalls, no hazard logic, 30% faster than draining. |
 | Early termination | Per-layer flags + read-only check pass | 57 clean layers in a row; full syndrome memory | Saves 0.65–0.85 iterations per page for 57 flags and a small FSM. A full syndrome would save only 0.1–0.35 more, for a 14.6 kbit, 4-port memory. |
@@ -790,7 +790,7 @@ The contract has six parts:
 * **RTL.** The encoder and decoder are implemented and verified bit-exact in
   Verilator (`rtl/README.md`): AXI4-Stream in and out, APB3 registers, debug
   counters. The decoder runs the pipelined, overlapped datapath at about
-  9 200 clocks per iteration, against the ideal 8 732, and spends 2 303
+  9,200 clocks per iteration, against the ideal 8,732, and spends 2,303
   clocks per page on the combined output/load pass. Together they move the
   400 Mbit/s limit at 200 MHz from RBER ≈ 0.71% to ≈ 0.68%. Yosys synthesis puts the
   decoder at about 31 k LUTs and 88.5 RAMB36 (section 5.1): an XC7A100T

@@ -84,20 +84,20 @@ set includes them. The default code's copies are in `codes/rtl_z256/`.
 
 **Streams:**
 * **Input `s_axis`:** one frame of info is `INFO_BITS / DATA_W` beats,
-  16 528 B (2 066 beats at 64 bits).
+  16,528 B (2,066 beats at 64 bits).
 * **Output `m_axis`:** the codeword in transmission order. That is the info,
   passed through as it arrives, then parity blocks p0, p1 … p56. In total
-  18 352 B (2 294 beats at 64 bits), with `tlast` on the last beat.
+  18,352 B (2,294 beats at 64 bits), with `tlast` on the last beat.
 * **Next frame:** input for it is accepted once the current frame's parity
   has been emitted.
 
-**Throughput** (measured, no stalls): 8 898 clocks per frame at 64 bits, or
-44 µs per page at 200 MHz, about 7× the 400 Mbit/s requirement (8 782 at
+**Throughput** (measured, no stalls): 8,898 clocks per frame at 64 bits, or
+44 µs per page at 200 MHz, about 7× the 400 Mbit/s requirement (8,782 at
 128 bits). The λ engine takes G = 4 clocks per column entry, 16 per info
 block, so it holds input back to about one beat in four (counted in
-`DBG_ENGINE_STALL`). At 8 bits the bus alone needs 18 352 clocks per frame,
+`DBG_ENGINE_STALL`). At 8 bits the bus alone needs 18,352 clocks per frame,
 still about 3.6× the requirement. The first version, with a 256-bit engine,
-took 2 414 clocks at 64 bits for about twice the logic.
+took 2,414 clocks at 64 bits for about twice the logic.
 
 **Inside:**
 1. **Block assembler:** a 256-bit assembler. At the frame's last beat, the
@@ -191,8 +191,8 @@ Bit-exact with `FixedDecoder`. The core implements:
 | `NH` | 64 | lanes (G = Z / NH groups per layer) |
 | `DATA_W` | 64 | stream width, 32 or 64 |
 | `CH_W` / `APP_W` / `C2V_W` | 5 / 9 / 7 | LLR widths (4 / 8 / 6 to save block RAM) |
-| `IN_FIFO_DEPTH` | `N_TX / DATA_W` (2 294) | input FIFO, beats: one hard-read page. `3 * N_TX / DATA_W` holds a soft page. 0: no FIFO. |
-| `OUT_FIFO_DEPTH` | `INFO_BITS / DATA_W + 1` (2 067) | output FIFO, beats: one decoded page and its status beat. 0: no FIFO. |
+| `IN_FIFO_DEPTH` | `N_TX / DATA_W` (2,294) | input FIFO, beats: one hard-read page. `3 * N_TX / DATA_W` holds a soft page. 0: no FIFO. |
+| `OUT_FIFO_DEPTH` | `INFO_BITS / DATA_W + 1` (2,067) | output FIFO, beats: one decoded page and its status beat. 0: no FIFO. |
 | `DEBUG` | 1 | debug counters |
 | `SCHED_FILE`, `GSTART_FILE`, `LOFF_FILE`, `CMASK_FILE` | | ROM images: schedule order, group starts, layer offsets, column-to-layer masks |
 
@@ -200,11 +200,11 @@ Bit-exact with `FixedDecoder`. The core implements:
 * **Input `s_axis`:** one page of read patterns in transmitted order,
   `READ_BITS` (1 or 3, from `CTRL.READ_MODE`) bits per codeword bit, packed
   LSB-first across beats. That is `N_TX · READ_BITS / DATA_W` beats per frame:
-  2 294 for a hard read or 6 882 for a soft read, at 64 bits. `READ_MODE` is
+  2,294 for a hard read or 6,882 for a soft read, at 64 bits. `READ_MODE` is
   sampled when a frame's first beat is accepted on `s_axis`, and the frame
   carries it through the input FIFO. The layout is described below under
   *Read-pattern layout*.
-* **Output `m_axis`:** the decoded info, 16 528 B in byte order (2 066 beats
+* **Output `m_axis`:** the decoded info, 16,528 B in byte order (2,066 beats
   at 64 bits), then one status beat with `tlast` (below). A failed decode
   still delivers its hard decisions, flagged as not converged.
 
@@ -212,7 +212,7 @@ Bit-exact with `FixedDecoder`. The core implements:
 
 | Bits | Field | Meaning |
 |---|---|---|
-| [15:0] | layers processed | Layers decoded (MB = 57 per iteration): iterations used = ⌈layers / 57⌉. A frame that hits the limit shows 57 × the limit, for example 1 710 at 30 iterations. |
+| [15:0] | layers processed | Layers decoded (MB = 57 per iteration): iterations used = ⌈layers / 57⌉. A frame that hits the limit shows 57 × the limit, for example 1,710 at 30 iterations. |
 | [16] | converged | 1: the hard decision satisfies every parity check (exact, `flags + check` early termination or a successful chain fix). 0: decode failed. The info bytes before it are the best-effort hard decisions. |
 | [17] | rescued | 1: the iteration limit was hit and the parity-chain fix then produced a valid codeword (frames with [17] set also have [16] set). |
 | [23:18] | — | 0 |
@@ -226,8 +226,8 @@ controller, [16] = 0 is the cue for a soft re-read.
 
 **Read-pattern layout on `s_axis`:**
 * **Codeword bit order:** transmitted order, the same as the encoder output
-  and the NAND page: info bits 0 … 132 223 (16 528 bytes), then the parity
-  block columns kb, kb+1, … (14 592 bits). The 128 shortened bits at the end
+  and the NAND page: info bits 0 … 132,223 (16,528 bytes), then the parity
+  block columns kb, kb+1, … (14,592 bits). The 128 shortened bits at the end
   of the last info block are not sent; the decoder loads them as +APP_MAX (a
   certain '0').
 * **Packing:** each codeword bit takes `READ_BITS` consecutive stream bits,
@@ -271,7 +271,7 @@ after it has been read. Both FIFOs are optional:
    block-column assemblers, 64 patterns per clock, while the other is written
    to the APP RAM through the LLR LUT, one word (64 LLRs) per clock. The
    shortened bits are loaded as +APP_MAX. It runs whenever the core is not
-   decoding, so a page loads in 2 296 clocks when its beats arrive at one per
+   decoding, so a page loads in 2,296 clocks when its beats arrive at one per
    clock.
 2. **Overlapped pipeline** (`docs/architecture.md` §4.4): two engines run
    at once, each streaming one edge per clock through the 64 lanes
@@ -296,11 +296,11 @@ after it has been read. Both FIFOs are optional:
      (set by a phase-1 read, cleared by its write-back). Any read of a pending
      word stops the run with `$fatal`.
 3. **Memories:**
-   * APP RAM: 2 296 × 576 b;
-   * C2V records: 228 × 64 × 19 b, through a 36-bit port (7 752 × 36, 34
+   * APP RAM: 2,296 × 576 b;
+   * C2V records: 228 × 64 × 19 b, through a 36-bit port (7,752 × 36, 34
      beats per group): prefetched while the previous group is read,
      committed during the group's write-back;
-   * C2V signs: 8 732 × 64 b;
+   * C2V signs: 8,732 × 64 b;
    * Q buffer: 2 slots × 39 × 64 × 10 b.
 
    Iteration 0 treats the record and sign RAMs as zero instead of clearing
@@ -313,17 +313,17 @@ after it has been read. Both FIFOs are optional:
 
 **Status:** bit-exact with the model. Measured (Verilator, regression
 vectors):
-* **Decode:** about 9 200–9 300 clocks per iteration on long decodes, against
+* **Decode:** about 9,200–9,300 clocks per iteration on long decodes, against
   the ideal 8 732. The difference is a write bubble of about 6 clocks at each
   layer boundary while early termination runs, plus the check passes. Before
-  pipelining for 200 MHz it was 9 030–9 120; the one-group-at-a-time first
+  pipelining for 200 MHz it was 9,030–9,120; the one-group-at-a-time first
   version took about 20 600.
-* **Between decodes,** with the page FIFOs: 2 303 clocks for hard reads
-  (2 296 is one APP word per clock), the output of one page and the load of
-  the next in one pass. A soft page is limited by its 6 882 input beats:
-  6 889 clocks. Before the page buffers, load and output took 4 593 + 4 652
+* **Between decodes,** with the page FIFOs: 2,303 clocks for hard reads
+  (2,296 is one APP word per clock), the output of one page and the load of
+  the next in one pass. A soft page is limited by its 6,882 input beats:
+  6,889 clocks. Before the page buffers, load and output took 4,593 + 4,652
   clocks for a hard read.
-* **First page:** 2 304 clocks from its first beat to decode start.
+* **First page:** 2,304 clocks from its first beat to decode start.
 * **Per page at 200 MHz:** about 6.9 iterations fit the 400 Mbit/s budget,
   enough up to RBER ≈ 0.68% (`docs/architecture.md` §5.2).
 * **Pipeline:** read engine: schedule, APP / sign read, rotate (register),
@@ -449,15 +449,15 @@ no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
 | Module | Logic LUTs | LUT-RAM (LUTs) | FFs | RAMB36 |
 |---|---|---|---|---|
 | `qcldpc_dec_lane` (× 64) | 141 | – | 69 | – |
-| `qcldpc_dec_core` without the lanes | 21 307 | 16 | 12 064 | 78.5 |
-| `qcldpc_dec_top` with FIFOs and counters | ≈ 1 110 | – | ≈ 1 030 | 10 |
-| **decoder** | **≈ 31 400** | **16** | **≈ 17 500** | **88.5** |
-| encoder (`qcldpc_enc_top`) | 3 292 | 44 | 2 298 | 3 |
+| `qcldpc_dec_core` without the lanes | 21,307 | 16 | 12,064 | 78.5 |
+| `qcldpc_dec_top` with FIFOs and counters | ≈ 1,110 | – | ≈ 1,030 | 10 |
+| **decoder** | **≈ 31,400** | **16** | **≈ 17,500** | **88.5** |
+| encoder (`qcldpc_enc_top`) | 3,292 | 44 | 2,298 | 3 |
 
 * **Block RAM:** APP 40, C2V signs 18, Q buffer 9, C2V records 8, schedule
   ROM and chain-fix flip list 3.5, page FIFOs 10.
 * **Largest logic in the core:** the two lane rotators (about 6.9 k LUTs) and
-  the C2V records in flight (4 × 1 216 flip-flops: prefetch, current, two
+  the C2V records in flight (4 × 1,216 flip-flops: prefetch, current, two
   write slots).
 * **Before the narrow record port** the full-width record RAM went to 6.5 k
   LUTs of LUT-RAM (80.5 RAMB36 then).
@@ -475,12 +475,12 @@ no timing. Results at the defaults (Nh = 64, 5/9/7, page FIFOs):
 bit, the fabric levels (LUT, MUXF7, MUXF8) on the deepest path into it.
 Carry chains are fast compared with fabric hops, so they don't count as
 levels; endpoints whose deepest path goes through a CARRY4 chain are counted
-in their own group. Decoder at the defaults, 57 292 endpoint bits:
+in their own group. Decoder at the defaults, 57,292 endpoint bits:
 
 | Fabric levels | 0 | 1 | 2–4 | 5–7 | 8–10 | 11–15 | 16–17 | 18–20 |
 |---|---|---|---|---|---|---|---|---|
-| endpoints, no carry chain | 27 748 | 3 543 | 6 051 | 6 956 | 67 | 814 | 328 | 10 |
-| endpoints, with a carry chain | 901 | 1 973 | 2 923 | 2 350 | 2 679 | 943 | – | 6 |
+| endpoints, no carry chain | 27,748 | 3,543 | 6,051 | 6,956 | 67 | 814 | 328 | 10 |
+| endpoints, with a carry chain | 901 | 1,973 | 2,923 | 2,350 | 2,679 | 943 | – | 6 |
 | cumulative | 50% | 60% | 75% | 91.5% | 96% | 99.4% | 99.97% | 100% |
 
 * **Datapath: at most 7 levels.** APP write register and APP / record
