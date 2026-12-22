@@ -6,11 +6,16 @@
 // the model's dumps (app_wr.mem, c2v_wr.mem, layer.mem, et_check.mem,
 // post.mem), the decoded bytes with hard.mem and the status beat with
 // expect.svh. Configuration (read mode, LUT, iteration limit, ET threshold,
-// chain fix) comes from the set's vectors_pkg.sv and lut.mem.
+// chain fix) comes from the set's vectors_pkg.sv and lut.mem. Each frame's
+// command (read mode, hard-LUT index) goes on s_axis_cmd with its first beat; even
+// frames select hard table lut_a and odd frames lut_b, which both hold the
+// set's LUT, while the other tables hold it negated. The status beat must
+// echo the command.
 //
 // Plusargs: +dir=<vector set> +first=N +count=N +repeat=N (send the range N
 // times) +in_gap=PCT +out_stall=PCT (random source gaps / sink stalls)
-// +serial=1 (send a frame only after the previous one is output).
+// +serial=1 (send a frame only after the previous one is output)
+// +lut_a=T +lut_b=T (hard tables 0-3 for even / odd frames; default 1, 2).
 module dec_tb;
   import qc_code_pkg::*;
 
@@ -47,10 +52,13 @@ module dec_tb;
   // ---------------------------------------------------------------- DUT
   logic [DATA_W-1:0] s_tdata, m_tdata;
   logic s_tvalid = 0, s_tready, s_tlast = 0, m_tvalid, m_tready = 0, m_tlast;
-  logic [8*CH_W-1:0] cfg_lut;
+  logic [2:0] s_cmd = '0;                  // frame command: [0] soft, [2:1] hard-LUT index
+  logic [8*CH_W-1:0] cfg_lut, cfg_lut_h;   // soft table; the four hard tables
   logic tr_dec_start, tr_dec_end;
   logic busy, frame_start, frame_done, res_conv, res_resc, err_e, err_m;
   logic [1:0] phase;
+  logic c_res_soft;          // core mode: the command echo ports (the status beat is checked)
+  logic [1:0] c_res_sel;
   logic [15:0] res_layers, res_checks;
   logic tr_app_we, tr_rec_we, tr_layer_done, tr_layer_flag, tr_check, tr_post;
   logic [WA-1:0] tr_app_addr, tr_post_addr;
@@ -73,6 +81,7 @@ module dec_tb;
     ) dut (
       .aclk, .aresetn(rst_n),
       .s_axis_tdata(s_tdata), .s_axis_tvalid(s_tvalid), .s_axis_tready(s_tready), .s_axis_tlast(s_tlast),
+      .s_axis_cmd(s_cmd),
       .m_axis_tdata(m_tdata), .m_axis_tvalid(m_tvalid), .m_axis_tready(m_tready), .m_axis_tlast(m_tlast),
       .psel, .penable, .pwrite, .paddr, .pwdata, .prdata, .pready, .pslverr, .irq,
       .tr_app_we, .tr_app_addr, .tr_app_data, .tr_rec_we, .tr_rec_data,
@@ -93,14 +102,14 @@ module dec_tb;
       .LOFF_FILE({VDIR, "/layer_offset.mem"}), .CMASK_FILE({VDIR, "/col_layer_mask.mem"})
     ) dut (
       .clk(aclk), .rst_n, .enable(1'b1),
-      .cfg_soft(RB == 3), .cfg_lut_hard(cfg_lut[2*CH_W-1:0]), .cfg_lut_soft(cfg_lut),
+      .cfg_soft(s_cmd[0]), .cfg_lut_sel(s_cmd[2:1]), .cfg_lut_hard(cfg_lut_h), .cfg_lut_soft(cfg_lut),
       .cfg_iter_hard(8'(vectors_pkg::MAX_ITER)), .cfg_iter_soft(8'(vectors_pkg::MAX_ITER)),
       .cfg_et_k(7'(vectors_pkg::ET_CHECK_MAX)), .cfg_et_en(vectors_pkg::EARLY_TERM),
       .cfg_cf_en(vectors_pkg::CHAIN_FIX),
       .s_tdata, .s_tvalid, .s_tready, .s_tlast,
       .m_tdata, .m_tvalid, .m_tready, .m_tlast,
       .busy, .phase, .frame_start, .dec_start(tr_dec_start), .frame_done, .res_converged(res_conv),
-      .res_rescued(res_resc), .res_layers, .res_checks, .err_tlast_early(err_e), .err_tlast_missing(err_m),
+      .res_rescued(res_resc), .res_soft(c_res_soft), .res_lut_sel(c_res_sel), .res_layers, .res_checks, .err_tlast_early(err_e), .err_tlast_missing(err_m),
       .tr_app_we, .tr_app_addr, .tr_app_data, .tr_rec_we, .tr_rec_data,
       .tr_layer_done, .tr_layer_flag, .tr_check, .tr_check_after, .tr_check_mask, .tr_check_pass,
       .tr_dec_end, .tr_post, .tr_post_addr, .tr_post_bank
@@ -117,6 +126,7 @@ module dec_tb;
   logic [CH_W-1:0]  lut_m   [8];
   string dir;
   int first = 0, count = NV, reps = 1, in_gap = 0, out_stall = 20, serial = 0;
+  int lut_a = 1, lut_b = 2;   // hard tables holding the set's LUT, used by even / odd frames
   int nframes = 0, nvec = 0;
   int errors = 0, v_errors = 0;
   // trace side: the frame being decoded
@@ -135,6 +145,10 @@ module dec_tb;
 
   function automatic int vec_of(int f);
     return first + (f % nvec);
+  endfunction
+
+  function automatic logic [1:0] sel_of(int f);
+    return 2'((f % 2 == 0) ? lut_a : lut_b);
   endfunction
 
   function automatic int expect_param(string path, string name);
@@ -278,6 +292,7 @@ module dec_tb;
         end
         s_tdata  = w;
         s_tlast  = (b == IN_BEATS - 1);
+        s_cmd    = (b == 0) ? {sel_of(f), 1'(RB == 3)} : 3'($urandom);   // ignored after the first beat
         s_tvalid = 1;
         #1;
         while (!s_tready) begin
@@ -334,6 +349,8 @@ module dec_tb;
       if (int'(status[15:0]) != exp_layers) fail($sformatf("frame %0d: layers %0d, ref %0d", f, status[15:0], exp_layers));
       if (int'(status[16]) != exp_conv)     fail($sformatf("frame %0d: converged %0d, ref %0d", f, status[16], exp_conv));
       if (int'(status[17]) != exp_rescue)   fail($sformatf("frame %0d: rescued %0d, ref %0d", f, status[17], exp_rescue));
+      if (status[20:18] != {sel_of(f), 1'(RB == 3)} || status[23:21] != 3'd0)
+        fail($sformatf("frame %0d: status command echo %0d, sent %0d", f, status[23:18], {sel_of(f), 1'(RB == 3)}));
       sum_layers += exp_layers;
       sum_failed += int'(exp_conv == 0);
       sum_rescued += exp_rescue;
@@ -364,12 +381,19 @@ module dec_tb;
     void'($value$plusargs("count=%d", count));
     void'($value$plusargs("repeat=%d", reps));
     void'($value$plusargs("serial=%d", serial));
+    void'($value$plusargs("lut_a=%d", lut_a));
+    void'($value$plusargs("lut_b=%d", lut_b));
     nvec    = (first + count > NV) ? NV - first : count;
     nframes = nvec * reps;
     for (int p = 0; p < 8; p++) lut_m[p] = '0;
     $readmemh({dir, "/lut.mem"}, lut_m, 0, (1 << RB) - 1);
     cfg_lut = '0;
     for (int p = 0; p < (1 << RB); p++) cfg_lut[CH_W*p +: CH_W] = lut_m[p];
+    // hard tables: the set's LUT in tables lut_a and lut_b, negated in the
+    // others, so decoding with a wrong table breaks the trace comparison
+    for (int t = 0; t < 4; t++)
+      for (int p = 0; p < 2; p++)
+        cfg_lut_h[CH_W*(2*t+p) +: CH_W] = (t == lut_a || t == lut_b) ? lut_m[p] : -lut_m[p];
     $display("dec_tb: %s, NH=%0d DATA_W=%0d, %0d-bit read, max %0d iterations, vectors %0d..%0d of %0d x %0d, %s",
              USE_TOP ? $sformatf("top (FIFOs %0d / %0d beats)", IN_FIFO_DEPTH, OUT_FIFO_DEPTH) : "core",
              NH, DATA_W, RB, vectors_pkg::MAX_ITER, first, first + nvec - 1, NV, reps,
@@ -388,9 +412,18 @@ module dec_tb;
         apb_write(12'h044, {8'($signed(lut_m[3])), 8'($signed(lut_m[2])), 8'($signed(lut_m[1])), 8'($signed(lut_m[0]))});
         apb_write(12'h048, {8'($signed(lut_m[7])), 8'($signed(lut_m[6])), 8'($signed(lut_m[5])), 8'($signed(lut_m[4]))});
       end else begin
-        apb_write(12'h040, {16'd0, 8'($signed(lut_m[1])), 8'($signed(lut_m[0]))});
       end
-      apb_write(12'h008, {25'd0, vectors_pkg::CHAIN_FIX, vectors_pkg::EARLY_TERM, RB == 3, 4'b0001});
+      begin   // hard tables 0-3, a byte per entry, sign-extended
+        logic [31:0] w [2];
+        for (int t = 0; t < 4; t++)
+          for (int p = 0; p < 2; p++)
+            w[t / 2][8*(2*(t%2)+p) +: 8] = 8'($signed(cfg_lut_h[CH_W*(2*t+p) +: CH_W]));
+        apb_write(12'h040, w[0]);
+        apb_write(12'h04C, w[1]);
+        apb_read(12'h04C, d);
+        if (d[31:16] != w[1][31:16]) begin $display("  FAIL LUT_HARD23 readback %08x", d); errors++; end
+      end
+      apb_write(12'h008, {25'd0, vectors_pkg::CHAIN_FIX, vectors_pkg::EARLY_TERM, 5'b00001});
       apb_write(12'h024, 32'h800);   // IRQ on FRAME_DONE
     end
     fork
@@ -411,7 +444,7 @@ module dec_tb;
       logic [31:0] d;
       repeat (20) @(posedge aclk);
       apb_read(12'h010, d); if (d != nframes) begin $display("  FAIL FRAMES %0d, want %0d", d, nframes); errors++; end
-      apb_read(12'h050, d); if (d != {last_status[31:24], 6'd0, last_status[17:16], last_status[15:0]}) begin
+      apb_read(12'h050, d); if (d != {last_status[31:24], 3'd0, last_status[20:16], last_status[15:0]}) begin
         $display("  FAIL LAST_RESULT %08x", d); errors++; end
       apb_read(12'h054, d); if (d != sum_failed) begin $display("  FAIL FRAMES_FAILED %0d", d); errors++; end
       apb_read(12'h058, d); if (d != sum_rescued) begin $display("  FAIL FRAMES_RESCUED %0d", d); errors++; end

@@ -290,7 +290,7 @@ parentheses):
 | C2V signs 8,732 × 64 | 9 × 2 of 1024×36 | 18 |
 | Q FIFO + read hard decision 78 × 640 (78 × 576) | 9 (8) of 512×72 | 9 (8) |
 | C2V records (time-multiplexed) | 8 of 4096×9, 34 beats (7 of 1024×36, 31 beats) | 8 (7) |
-| input FIFO, one page of read patterns: 2,294 × 66 (6,882 × 66 for a soft page) | 5 (14) of 512×72 | 5 / 14 |
+| input FIFO, one page of read patterns: 2,294 × 68 (6,882 × 68 for a soft page) | 5 (14) of 512×72 | 5 / 14 |
 | output FIFO, one decoded page + status: 2,067 × 65 | 5 of 512×72 | 5 |
 | schedule ROM 2,183 × 19 | | 2.5 |
 | **total, 5/9/7 (4/8/6)** | | **87.5 / 96.5 (83 / 92)** |

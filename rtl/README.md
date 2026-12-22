@@ -47,7 +47,9 @@ set includes them. The default code's copies are in `codes/rtl_z256/`.
 * **Clock and reset:** one clock, `aclk`, for streams and APB. `aresetn` is
   synchronous and active low.
 * **AXI4-Stream data:** `tdata`, `tvalid`, `tready`, `tlast`; there is no
-  `tkeep`, `tstrb` or `tuser`. `DATA_W` is a parameter and a multiple of 8.
+  `tkeep` or `tstrb`, and a TUSER signal only where a block says so: the
+  decoder's frame command, `s_axis_cmd`, named for what it carries.
+  `DATA_W` is a parameter and a multiple of 8.
   Bytes are little-endian, byte 0 in `tdata[7:0]`. Bits are LSB-first: bit i
   of beat b is stream bit `b·DATA_W + i`. This is the same order as the
   `.mem` vector files, where bit p is bit p mod 8 of byte p/8.
@@ -198,12 +200,23 @@ Bit-exact with `FixedDecoder`. The core implements:
 
 **Streams:**
 * **Input `s_axis`:** one page of read patterns in transmitted order,
-  `READ_BITS` (1 or 3, from `CTRL.READ_MODE`) bits per codeword bit, packed
+  `READ_BITS` (1 or 3, from the frame's command) bits per codeword bit, packed
   LSB-first across beats. That is `N_TX · READ_BITS / DATA_W` beats per frame:
-  2,294 for a hard read or 6,882 for a soft read, at 64 bits. `READ_MODE` is
-  sampled when a frame's first beat is accepted on `s_axis`, and the frame
-  carries it through the input FIFO. The layout is described below under
-  *Read-pattern layout*.
+  2,294 for a hard read or 6,882 for a soft read, at 64 bits. The layout is
+  described below under *Read-pattern layout*.
+* **Frame command, `s_axis_cmd[2:0]`:** read on a frame's first beat and
+  ignored on the others. It is the `s_axis` interface's TUSER signal; an
+  `X_INTERFACE_INFO` attribute maps it as such for Vivado IP packaging.
+
+  | Bits | Field | Meaning |
+  |---|---|---|
+  | [0] | `CMD_SOFT`, read mode | 0: 1-bit hard read, 1: 3-bit soft read (sets the frame's length) |
+  | [2:1] | `CMD_LUT`, hard LUT | which of the four `LUT_HARD` tables a hard read uses; ignored for a soft read |
+
+  The command travels with the frame through the input FIFO, so commands
+  queue with their pages: a controller can send a normal read, a read with
+  the die's neighbour-wordline compensation and a soft re-read back to back,
+  each decoded with its own table. The status beat echoes the command.
 * **Output `m_axis`:** the decoded info, 16,528 B in byte order (2,066 beats
   at 64 bits), then one status beat with `tlast` (below). A failed decode
   still delivers its hard decisions, flagged as not converged.
@@ -215,7 +228,9 @@ Bit-exact with `FixedDecoder`. The core implements:
 | [15:0] | layers processed | Layers decoded (MB = 57 per iteration): iterations used = ⌈layers / 57⌉. A frame that hits the limit shows 57 × the limit, for example 1,710 at 30 iterations. |
 | [16] | converged | 1: the hard decision satisfies every parity check (exact, `flags + check` early termination or a successful chain fix). 0: decode failed. The info bytes before it are the best-effort hard decisions. |
 | [17] | rescued | 1: the iteration limit was hit and the parity-chain fix then produced a valid codeword (frames with [17] set also have [16] set). |
-| [23:18] | — | 0 |
+| [18] | read mode | the frame's command, echoed: 0 hard, 1 soft |
+| [20:19] | hard LUT | the frame's command, echoed (sent value, also for a soft read) |
+| [23:21] | — | 0 |
 | [31:24] | check passes | Early-termination read-only check passes run, saturating at 255. |
 | [DATA_W−1:32] | — | 0 |
 
@@ -250,7 +265,7 @@ controller, [16] = 0 is the cue for a soft re-read.
 
   The MSB (bit 2) is the hard-read bit, the value a 1-bit read gives for the
   same cell. A hard read's bit is 0 for '0' (`LUT_HARD`: +15) and 1 for '1'
-  (−15). A device that labels its soft levels differently only needs the 8
+  (−15) in every table by default. A device that labels its soft levels differently only needs the 8
   LUT entries permuted to match.
 
 **Page buffers** (`docs/architecture.md` §5.3): by default each FIFO holds
@@ -340,8 +355,8 @@ Next: Vivado for timing.
 | Offset | Name | Access | Content |
 |---|---|---|---|
 | 0x000 | ID | RO | `0x51444543` ("QDEC") |
-| 0x004 | VERSION | RO | `0x00020000` |
-| 0x008 | CTRL | RW | [0] ENABLE: accept frames (reset 1). [1] SOFT_RESET. [2] DBG_CLEAR. [4] READ_MODE: 0 hard 1-bit, 1 soft 3-bit (reset 0). [5] ET_EN (reset 1). [6] CHAIN_FIX_EN (reset 1). |
+| 0x004 | VERSION | RO | `0x00030000` |
+| 0x008 | CTRL | RW | [0] ENABLE: accept frames (reset 1). [1] SOFT_RESET. [2] DBG_CLEAR. [5] ET_EN (reset 1). [6] CHAIN_FIX_EN (reset 1). |
 | 0x00C | STATUS | RO / W1C | [0] BUSY (a frame is loading, decoding or being output), [2:1] PHASE (0 idle, 1 load only, 2 decode, 3 output with the next load). Sticky, W1C: [8] ERR_TLAST_EARLY, [9] ERR_TLAST_MISSING, [10] DECODE_FAIL (a frame did not converge), [11] FRAME_DONE. |
 | 0x010 | FRAMES | RO | frames decoded |
 | 0x014 | CFG0 | RO | [15:0] Z, [31:16] DATA_W |
@@ -352,15 +367,16 @@ Next: Vivado for timing.
 | 0x028 | FIFO_DEPTHS | RO | [15:0] input FIFO, [31:16] output FIFO |
 | 0x030 | ITER_LIMIT | RW | [7:0] hard read (reset 30), [15:8] soft read (reset 50) |
 | 0x034 | ET_K | RW | [6:0] check pass when at most this many layers are unverified (reset 4) |
-| 0x040 | LUT_HARD | RW | [7:0] entry 0, [15:8] entry 1. Signed, low CH_W bits used. Reset +15, −15. |
+| 0x040 | LUT_HARD01 | RW | hard tables 0 and 1, a byte per entry: [7:0] table 0 entry 0, [15:8] table 0 entry 1, [23:16] and [31:24] table 1. Signed, low CH_W bits used. Reset +15, −15 for every table. |
 | 0x044 | LUT_SOFT_LO | RW | entries 0–3, a byte each (reset 15, 10, 6, 2) |
 | 0x048 | LUT_SOFT_HI | RW | entries 4–7 (reset −2, −6, −10, −15) |
-| 0x050 | LAST_RESULT | RO | last frame: [15:0] layers, [16] converged, [17] rescued, [31:24] check passes |
+| 0x04C | LUT_HARD23 | RW | hard tables 2 and 3, as LUT_HARD01 |
+| 0x050 | LAST_RESULT | RO | last frame: [15:0] layers, [16] converged, [17] rescued, [18] read mode, [20:19] hard LUT, [31:24] check passes |
 | 0x054 | FRAMES_FAILED | RO | frames not converged |
 | 0x058 | FRAMES_RESCUED | RO | frames rescued by the chain fix |
 
-`READ_MODE` is sampled when a frame's first beat is accepted on `s_axis`
-and travels with the frame. The other settings are used when the frame
+The frame command (`s_axis_cmd`) is sampled when a frame's first beat is accepted on
+`s_axis` and travels with the frame. The registers are used when the frame
 reaches the core: `ITER_LIMIT` when its first beat leaves the input FIFO,
 `LUT_*` while it loads, `ET_*` and `CHAIN_FIX_EN` while it decodes. With
 frames queued in the FIFO, change them only between bursts (STATUS.BUSY = 0
@@ -411,8 +427,11 @@ by event, against the model's dumps:
 * every chain-fix flip;
 * the decoded bytes and the status beat.
 
-In the top modes it also configures the core over APB (read mode, LUT,
-limits, ET, chain fix) and checks the result registers, STATUS, IRQ and the
+Every frame carries its command on `s_axis_cmd`. Even and odd frames select
+different hard tables, and both hold the set's LUT. The other two tables
+hold it negated, so a wrong selection breaks the trace comparison. Each
+status beat must echo its frame's command. In the top modes it also
+configures the core over APB (LUTs, limits, ET, chain fix) and checks the result registers, STATUS, IRQ and the
 debug counters against exact expected sums. `top` uses the default page
 FIFOs, `top0` none (as behind a DMA engine), `topsmall` 64-beat FIFOs.
 

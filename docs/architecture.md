@@ -368,9 +368,14 @@ CSRs. Entries may be asymmetric or 0 (erasure). Any device encoding of hard
 and soft bits is a permutation of the LUT.
 
 The defaults are ±15 for a hard read, and 15,10,6,2,−2,−6,−10,−15 for a 3-bit
-read with the read thresholds 0.4σ apart (section 6.6). Hard and soft reads
-have separate LUT registers. Each frame uses the table of its own read mode,
-which is tagged on the frame when it enters the decoder.
+read with the read thresholds 0.4σ apart (section 6.6). There is one soft
+table and four hard tables. A hard read's reliability depends on how the die
+read the page (with or without its own neighbour-wordline compensation, for
+example), so each read type can have its own hard table; soft reads already
+resolve the threshold shifts. Each frame carries a command on the input stream
+(`s_axis_cmd`, the stream's TUSER, on its first beat): its read mode and, for a hard read, which hard
+table to use. Commands therefore queue with their pages, and the status beat
+echoes them.
 
 **Soft pattern order.** A 3-bit pattern is the plain-binary index of the
 level the cell falls into, from 0 (strongest '0', above every threshold) to 7
@@ -511,9 +516,11 @@ sequenceDiagram
 * **Optional.** A depth of 0 removes a FIFO: the core then stalls the stream
   itself, so a DMA engine with pages in external memory can feed it directly,
   saving 10 RAMB36.
-* **Read mode per frame.** The top tags each beat with the read mode when it
-  enters `s_axis`, so pages queued in the input FIFO keep the mode they were
-  sent with.
+* **Command per frame.** Each page's first beat carries its command on
+  `s_axis_cmd` (read mode and hard-LUT index), and the top tags every beat with it
+  on the way into the input FIFO. Pages queued there keep the command they
+  were sent with, so a controller can queue reads of different types without
+  touching registers between them.
 
 ---
 

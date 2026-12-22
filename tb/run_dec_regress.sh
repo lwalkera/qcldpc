@@ -13,6 +13,8 @@
 #   chain     planted 6-bit parity chains (chain fix rescues, post flips)
 #   kbchain   a column-kb bit held wrong by two planted chains (rescued only
 #             through a kb candidate: working-set toggles)
+# Every frame carries its command on s_axis_cmd; even and odd frames select
+# different hard-LUT tables (the other two hold a wrong LUT), per configuration.
 # Usage: tb/run_dec_regress.sh <qcldpc binary> <work dir>
 set -euo pipefail
 bin=$(realpath "${1:?usage: $0 <qcldpc binary> <work dir>}")
@@ -45,10 +47,10 @@ fail=0
 for set in hard hardfail soft chain kbchain; do
   for dut in core top top0 topsmall; do
     case "$dut" in
-      core)     args=(+repeat=2 +in_gap=10 +out_stall=20);;
-      top)      args=(+repeat=2 +out_stall=20);;
-      top0)     args=(+repeat=2 +out_stall=60);;
-      topsmall) args=(+serial=1 +out_stall=20);;
+      core)     args=(+repeat=2 +in_gap=10 +out_stall=20 +lut_a=1 +lut_b=2);;
+      top)      args=(+repeat=2 +out_stall=20 +lut_a=3 +lut_b=0);;
+      top0)     args=(+repeat=2 +out_stall=60 +lut_a=0 +lut_b=3);;
+      topsmall) args=(+serial=1 +out_stall=20 +lut_a=2 +lut_b=1);;
     esac
     if out=$("$here/run_dec.sh" "$work/$set" "$dut" -- "${args[@]}" 2>&1) && grep -q '^PASS' <<<"$out"; then
       echo "PASS [$set $dut] $(grep -c '^vec.*PASS' <<<"$out") frames; $(grep '^summary' <<<"$out" | cut -d: -f2-)"

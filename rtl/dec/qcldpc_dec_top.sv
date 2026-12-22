@@ -13,9 +13,14 @@
 // external memory and streams them at the core's pace); small depths give
 // plain distributed-RAM FIFOs.
 //
-// READ_MODE is sampled when a frame's first beat is accepted on s_axis and
-// travels with the frame through the input FIFO, so frames queued in the
-// buffer keep the mode they were sent with.
+// Frame command on s_axis_cmd, sampled with a frame's first beat and ignored
+// on the others: CMD_SOFT = read mode (0: 1-bit hard, 1: 3-bit soft), CMD_LUT
+// = hard-LUT index (LUT_HARD table 0..3; ignored for soft reads). It is the
+// s_axis interface's TUSER signal (X_INTERFACE_INFO maps it for Vivado IP
+// packaging), named for what it carries. It
+// travels with the frame through the input FIFO, so commands can be queued:
+// each frame decodes with the mode and table it was sent with, and its status
+// beat echoes them.
 //
 // One clock (aclk) for streams and APB; aresetn is synchronous, active low.
 // The tr_* outputs are the core's trace taps for testbenches; leave them
@@ -47,6 +52,8 @@ module qcldpc_dec_top
   input  logic              s_axis_tvalid,
   output logic              s_axis_tready,
   input  logic              s_axis_tlast,
+  (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 s_axis TUSER" *)
+  input  logic [2:0]        s_axis_cmd,   // frame command, first beat: CMD_SOFT, CMD_LUT
   // decoded info + status out
   output logic [DATA_W-1:0] m_axis_tdata,
   output logic              m_axis_tvalid,
@@ -83,35 +90,40 @@ module qcldpc_dec_top
   localparam int ILW = $clog2(IN_FIFO_DEPTH + 2);
   localparam int OLW = $clog2(OUT_FIFO_DEPTH + 2);
   localparam int HARD_BEATS = N_TX / DATA_W;
+  // s_axis_cmd fields
+  localparam int CMD_SOFT = 0;          // read mode: 0 hard 1-bit, 1 soft 3-bit
+  localparam int CMD_LUT  = 1;          // [CMD_LUT +: 2]: hard-LUT index
   localparam int SOFT_BEATS = 3 * N_TX / DATA_W;
 
   // ---------------------------------------------------------------- registers (state)
-  logic       ctrl_enable, soft_reset, dbg_clear, ctrl_soft, ctrl_et_en, ctrl_cf_en;
+  logic       ctrl_enable, soft_reset, dbg_clear, ctrl_et_en, ctrl_cf_en;
   logic [7:0] iter_hard, iter_soft;
   logic [6:0] et_k;
-  logic [7:0] lut_hard [2];
+  logic [7:0] lut_hard [8];          // table t, entry p at [2*t + p]
   logic [7:0] lut_soft [8];
   wire  core_rst_n = aresetn && !soft_reset;
 
-  logic [2*CH_W-1:0] cfg_lut_hard;
+  logic [8*CH_W-1:0] cfg_lut_hard;
   logic [8*CH_W-1:0] cfg_lut_soft;
   always_comb begin
-    for (int p = 0; p < 2; p++) cfg_lut_hard[CH_W*p +: CH_W] = lut_hard[p][CH_W-1:0];
+    for (int p = 0; p < 8; p++) cfg_lut_hard[CH_W*p +: CH_W] = lut_hard[p][CH_W-1:0];
     for (int p = 0; p < 8; p++) cfg_lut_soft[CH_W*p +: CH_W] = lut_soft[p][CH_W-1:0];
   end
 
-  // ---------------------------------------------------------------- read-mode tag
-  // Frames are counted by beats on s_axis; each beat carries its frame's mode.
+  // ---------------------------------------------------------------- command tag
+  // Frames are counted by beats on s_axis; each beat carries its frame's
+  // command, taken from s_axis_cmd on the first beat.
   logic [$clog2(SOFT_BEATS + 1)-1:0] tag_beats;   // beats of the current frame so far, 0 = between frames
-  logic                              tag_soft;
-  wire  s_acc    = s_axis_tvalid && s_axis_tready;
-  wire  beat_soft = (tag_beats == '0) ? ctrl_soft : tag_soft;
+  logic [2:0]                        tag_cmd;
+  wire  s_acc     = s_axis_tvalid && s_axis_tready;
+  wire  [2:0] beat_cmd = (tag_beats == '0) ? s_axis_cmd : tag_cmd;
+  wire  beat_soft = beat_cmd[CMD_SOFT];
   always_ff @(posedge aclk) begin
     if (!core_rst_n) begin
       tag_beats <= '0;
-      tag_soft  <= 1'b0;
+      tag_cmd   <= '0;
     end else if (s_acc) begin
-      if (tag_beats == '0) tag_soft <= ctrl_soft;
+      if (tag_beats == '0) tag_cmd <= s_axis_cmd;
       tag_beats <= (tag_beats + 1'b1 == $bits(tag_beats)'(beat_soft ? SOFT_BEATS : HARD_BEATS))
                    ? '0 : tag_beats + 1'b1;
     end
@@ -119,18 +131,19 @@ module qcldpc_dec_top
 
   // ---------------------------------------------------------------- input FIFO
   logic [DATA_W-1:0] ci_data;
-  logic              ci_valid, ci_ready, ci_last, ci_soft;
+  logic              ci_valid, ci_ready, ci_last;
+  logic [2:0]        ci_cmd;
   logic [ILW-1:0]    ififo_level;
   logic [31:0]       ififo_max, ififo_full;
   if (IN_FIFO_DEPTH > 0) begin : g_ififo
-    qcldpc_sync_fifo #(.WIDTH(DATA_W + 2), .DEPTH(IN_FIFO_DEPTH), .DEBUG(DEBUG)) u_ififo (
+    qcldpc_sync_fifo #(.WIDTH(DATA_W + 4), .DEPTH(IN_FIFO_DEPTH), .DEBUG(DEBUG)) u_ififo (
       .clk(aclk), .rst_n(core_rst_n),
-      .in_valid(s_axis_tvalid), .in_ready(s_axis_tready), .in_data({beat_soft, s_axis_tlast, s_axis_tdata}),
-      .out_valid(ci_valid), .out_ready(ci_ready), .out_data({ci_soft, ci_last, ci_data}),
+      .in_valid(s_axis_tvalid), .in_ready(s_axis_tready), .in_data({beat_cmd, s_axis_tlast, s_axis_tdata}),
+      .out_valid(ci_valid), .out_ready(ci_ready), .out_data({ci_cmd, ci_last, ci_data}),
       .level(ififo_level), .dbg_clear, .dbg_max_level(ififo_max), .dbg_full_cycles(ififo_full)
     );
   end else begin : g_no_ififo
-    assign {ci_soft, ci_last, ci_data, ci_valid} = {beat_soft, s_axis_tlast, s_axis_tdata, s_axis_tvalid};
+    assign {ci_cmd, ci_last, ci_data, ci_valid} = {beat_cmd, s_axis_tlast, s_axis_tdata, s_axis_tvalid};
     assign s_axis_tready = ci_ready;
     assign ififo_level   = '0;
     assign ififo_max     = '0;
@@ -141,18 +154,20 @@ module qcldpc_dec_top
   logic [DATA_W-1:0] co_data;
   logic              co_valid, co_ready, co_last;
   logic              busy, frame_start, dec_start, frame_done, res_conv, res_resc, err_early, err_missing;
-  logic [1:0]        phase;
+  logic              res_soft;
+  logic [1:0]        phase, res_sel;
   logic [15:0]       res_layers, res_checks;
   qcldpc_dec_core #(
     .NH(NH), .DATA_W(DATA_W), .CH_W(CH_W), .APP_W(APP_W), .C2V_W(C2V_W),
     .SCHED_FILE(SCHED_FILE), .GSTART_FILE(GSTART_FILE), .LOFF_FILE(LOFF_FILE), .CMASK_FILE(CMASK_FILE)
   ) u_core (
     .clk(aclk), .rst_n(core_rst_n), .enable(ctrl_enable),
-    .cfg_soft(ci_soft), .cfg_lut_hard, .cfg_lut_soft, .cfg_iter_hard(iter_hard), .cfg_iter_soft(iter_soft),
+    .cfg_soft(ci_cmd[CMD_SOFT]), .cfg_lut_sel(ci_cmd[CMD_LUT +: 2]), .cfg_lut_hard, .cfg_lut_soft, .cfg_iter_hard(iter_hard), .cfg_iter_soft(iter_soft),
     .cfg_et_k(et_k), .cfg_et_en(ctrl_et_en), .cfg_cf_en(ctrl_cf_en),
     .s_tdata(ci_data), .s_tvalid(ci_valid), .s_tready(ci_ready), .s_tlast(ci_last),
     .m_tdata(co_data), .m_tvalid(co_valid), .m_tready(co_ready), .m_tlast(co_last),
     .busy, .phase, .frame_start, .dec_start, .frame_done, .res_converged(res_conv), .res_rescued(res_resc),
+    .res_soft, .res_lut_sel(res_sel),
     .res_layers, .res_checks, .err_tlast_early(err_early), .err_tlast_missing(err_missing),
     .tr_app_we, .tr_app_addr, .tr_app_data, .tr_rec_we, .tr_rec_data,
     .tr_layer_done, .tr_layer_flag, .tr_check, .tr_check_after, .tr_check_mask, .tr_check_pass,
@@ -246,7 +261,7 @@ module qcldpc_dec_top
 
   // ---------------------------------------------------------------- APB
   localparam logic [31:0] ID      = 32'h5144_4543;   // "QDEC"
-  localparam logic [31:0] VERSION = 32'h0002_0000;
+  localparam logic [31:0] VERSION = 32'h0003_0000;
 
   logic [31:0] frames, frames_failed, frames_rescued, last_result;
   logic        st_err_early, st_err_missing, st_dec_fail, st_frame_done;
@@ -259,7 +274,6 @@ module qcldpc_dec_top
   always_ff @(posedge aclk) begin
     if (!aresetn) begin
       ctrl_enable    <= 1'b1;
-      ctrl_soft      <= 1'b0;
       ctrl_et_en     <= 1'b1;
       ctrl_cf_en     <= 1'b1;
       soft_reset     <= 1'b0;
@@ -267,8 +281,10 @@ module qcldpc_dec_top
       iter_hard      <= 8'd30;
       iter_soft      <= 8'd50;
       et_k           <= 7'd4;
-      lut_hard[0]    <= 8'(15);
-      lut_hard[1]    <= 8'(-15);
+      for (int t = 0; t < 4; t++) begin
+        lut_hard[2*t]   <= 8'(15);
+        lut_hard[2*t+1] <= 8'(-15);
+      end
       lut_soft[0]    <= 8'(15);
       lut_soft[1]    <= 8'(10);
       lut_soft[2]    <= 8'(6);
@@ -294,7 +310,8 @@ module qcldpc_dec_top
       if (frame_done) begin
         frames        <= frames + 32'd1;
         st_frame_done <= 1'b1;
-        last_result   <= {(res_checks > 16'd255) ? 8'd255 : res_checks[7:0], 6'd0, res_resc, res_conv, res_layers};
+        last_result   <= {(res_checks > 16'd255) ? 8'd255 : res_checks[7:0], 3'd0, res_sel, res_soft,
+                          res_resc, res_conv, res_layers};
         if (!res_conv) begin
           frames_failed <= frames_failed + 32'd1;
           st_dec_fail   <= 1'b1;
@@ -307,7 +324,6 @@ module qcldpc_dec_top
             ctrl_enable <= pwdata[0];
             soft_reset  <= pwdata[1];
             dbg_clear   <= pwdata[2];
-            ctrl_soft   <= pwdata[4];
             ctrl_et_en  <= pwdata[5];
             ctrl_cf_en  <= pwdata[6];
           end
@@ -323,10 +339,8 @@ module qcldpc_dec_top
             iter_soft <= pwdata[15:8];
           end
           12'h034: et_k <= pwdata[6:0];
-          12'h040: begin
-            lut_hard[0] <= pwdata[7:0];
-            lut_hard[1] <= pwdata[15:8];
-          end
+          12'h040: for (int p = 0; p < 4; p++) lut_hard[p]     <= pwdata[8*p +: 8];   // tables 0, 1
+          12'h04C: for (int p = 0; p < 4; p++) lut_hard[p + 4] <= pwdata[8*p +: 8];   // tables 2, 3
           12'h044: for (int p = 0; p < 4; p++) lut_soft[p]     <= pwdata[8*p +: 8];
           12'h048: for (int p = 0; p < 4; p++) lut_soft[p + 4] <= pwdata[8*p +: 8];
           default: ;
@@ -342,7 +356,7 @@ module qcldpc_dec_top
     case (paddr)
       12'h000: prdata = ID;
       12'h004: prdata = VERSION;
-      12'h008: prdata = {25'd0, ctrl_cf_en, ctrl_et_en, ctrl_soft, 3'd0, ctrl_enable};
+      12'h008: prdata = {25'd0, ctrl_cf_en, ctrl_et_en, 4'd0, ctrl_enable};
       12'h00C: prdata = {20'd0, st_err, 5'd0, phase, busy};
       12'h010: prdata = frames;
       12'h014: prdata = {16'(DATA_W), 16'(Z)};
@@ -353,9 +367,10 @@ module qcldpc_dec_top
       12'h028: prdata = {16'(OUT_FIFO_DEPTH), 16'(IN_FIFO_DEPTH)};
       12'h030: prdata = {16'd0, iter_soft, iter_hard};
       12'h034: prdata = {25'd0, et_k};
-      12'h040: prdata = {16'd0, lut_hard[1], lut_hard[0]};
+      12'h040: prdata = {lut_hard[3], lut_hard[2], lut_hard[1], lut_hard[0]};
       12'h044: prdata = {lut_soft[3], lut_soft[2], lut_soft[1], lut_soft[0]};
       12'h048: prdata = {lut_soft[7], lut_soft[6], lut_soft[5], lut_soft[4]};
+      12'h04C: prdata = {lut_hard[7], lut_hard[6], lut_hard[5], lut_hard[4]};
       12'h050: prdata = last_result;
       12'h054: prdata = frames_failed;
       12'h058: prdata = frames_rescued;
@@ -388,5 +403,7 @@ module qcldpc_dec_top
   end
 
   logic unused;
-  assign unused = &{1'b0, pwdata[31:16], lut_hard[0][7:CH_W], lut_hard[1][7:CH_W], res_checks[15:8]};
+  assign unused = &{1'b0, pwdata[31:16], lut_hard[0][7:CH_W], lut_hard[1][7:CH_W], lut_hard[2][7:CH_W],
+                    lut_hard[3][7:CH_W], lut_hard[4][7:CH_W], lut_hard[5][7:CH_W], lut_hard[6][7:CH_W],
+                    lut_hard[7][7:CH_W], res_checks[15:8]};
 endmodule

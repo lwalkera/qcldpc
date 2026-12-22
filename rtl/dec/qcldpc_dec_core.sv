@@ -28,7 +28,8 @@
 // page-sized stream buffers in front and behind (qcldpc_dec_top), the only
 // time per page outside decoding is that pass, about NB * G clocks.
 // Status beat: [15:0] layers processed, [16] converged, [17] rescued by the
-// chain fix, [31:24] check passes (saturating at 255).
+// chain fix, [18] read mode and [20:19] hard-LUT index the frame was sent
+// with, [31:24] check passes (saturating at 255).
 module qcldpc_dec_core
   import qc_code_pkg::*;
 #(
@@ -55,7 +56,8 @@ module qcldpc_dec_core
   // configuration
   input  logic              cfg_soft,          // read mode of the frame whose first beat is on s_t*
                                                // (0: 1-bit hard, 1: 3-bit soft), sampled with that beat
-  input  logic [2*CH_W-1:0] cfg_lut_hard,      // entry p at [p*CH_W +: CH_W], two's complement
+  input  logic [1:0]        cfg_lut_sel,       // hard-LUT index of that frame, sampled with that beat
+  input  logic [8*CH_W-1:0] cfg_lut_hard,      // table t, entry p at [(2*t+p)*CH_W +: CH_W], two's complement
   input  logic [8*CH_W-1:0] cfg_lut_soft,      // used while a frame of that mode loads
   input  logic [7:0]        cfg_iter_hard,
   input  logic [7:0]        cfg_iter_soft,
@@ -81,6 +83,8 @@ module qcldpc_dec_core
   output logic              frame_done,        // pulse: status beat accepted
   output logic              res_converged,
   output logic              res_rescued,
+  output logic              res_soft,          // read mode and hard-LUT index of the frame
+  output logic [1:0]        res_lut_sel,       // (valid with frame_done, as the res_* above)
   output logic [15:0]       res_layers,
   output logic [15:0]       res_checks,
   output logic              err_tlast_early,
@@ -243,6 +247,9 @@ module qcldpc_dec_core
   state_t state;
 
   logic       rd_soft;                 // read mode of the frame being loaded
+  logic [1:0] rd_sel;                  // its hard-LUT index
+  logic       dec_soft;                // read mode and hard-LUT index of the frame being
+  logic [1:0] dec_sel;                 // decoded / output (for the status beat)
   logic [7:0] iter_limit;              // its iteration limit
 
   // ================================================================ loader
@@ -303,6 +310,10 @@ module qcldpc_dec_core
   logic [CPC-1:0]    ld_sh;
   assign ld_pats = ab_wr ? asm_pat[1] : asm_pat[0];   // explicit 2:1 selects (a variable index on a
   assign ld_sh   = ab_wr ? asm_sh[1]  : asm_sh[0];    // packed array synthesises as a shifter)
+  // the frame's hard table, selected once for all lanes
+  logic [2*CH_W-1:0] lut_h;
+  assign lut_h = rd_sel[1] ? (rd_sel[0] ? cfg_lut_hard[6*CH_W +: 2*CH_W] : cfg_lut_hard[4*CH_W +: 2*CH_W])
+                           : (rd_sel[0] ? cfg_lut_hard[2*CH_W +: 2*CH_W] : cfg_lut_hard[0      +: 2*CH_W]);
   always_comb begin
     for (int b = 0; b < NH; b++) begin
       logic [2:0]       pat;
@@ -311,7 +322,7 @@ module qcldpc_dec_core
       for (int a = 0; a < G; a++)
         if (ld_a == (WG+1)'(a)) pat = ld_pats[a + G * b];
       if (!rd_soft) pat = {2'b00, pat[0]};
-      lv  = rd_soft ? cfg_lut_soft[CH_W * int'(pat) +: CH_W] : cfg_lut_hard[CH_W * int'(pat[0]) +: CH_W];
+      lv  = rd_soft ? cfg_lut_soft[CH_W * int'(pat) +: CH_W] : (pat[0] ? lut_h[CH_W +: CH_W] : lut_h[0 +: CH_W]);
       ld_word[b] = ld_sh[(G * b) / CK] ? APP_W'(APP_MAX) : APP_W'($signed(lv));
     end
   end
@@ -637,6 +648,8 @@ module qcldpc_dec_core
       m_tdata[15:0]  = layers_done;
       m_tdata[16]    = converged;
       m_tdata[17]    = rescued;
+      m_tdata[18]    = dec_soft;
+      m_tdata[20:19] = dec_sel;
       m_tdata[31:24] = (checks > 16'd255) ? 8'd255 : checks[7:0];
       m_tlast        = 1'b1;
     end else if (state == S_OUT && obuf_full[oe_buf]) begin
@@ -649,6 +662,8 @@ module qcldpc_dec_core
   assign busy          = (state != S_IDLE) || ld_busy || ld_done;
   assign res_converged = converged;
   assign res_rescued   = rescued;
+  assign res_soft      = dec_soft;
+  assign res_lut_sel   = dec_sel;
   assign res_layers    = layers_done;
   assign res_checks    = checks;
   always_comb begin
@@ -1452,8 +1467,14 @@ module qcldpc_dec_core
       asm_full <= '{1'b0, 1'b0};
       ab_fill  <= 1'b0;
       ab_wr    <= 1'b0;
+      dec_soft <= 1'b0;
+      dec_sel  <= '0;
     end else begin
-      if (state == S_INIT) ld_done <= 1'b0;   // the decoder takes the frame
+      if (state == S_INIT) begin             // the decoder takes the frame
+        ld_done  <= 1'b0;
+        dec_soft <= rd_soft;
+        dec_sel  <= rd_sel;
+      end
       // gearbox: beats in, CK-pattern chunks out
       if (ld_en) begin
         logic [BUF_W-1:0] g;
@@ -1473,6 +1494,7 @@ module qcldpc_dec_core
       end
       if (frame_start) begin
         rd_soft      <= cfg_soft;
+        rd_sel       <= cfg_lut_sel;
         iter_limit   <= ((cfg_soft ? cfg_iter_soft : cfg_iter_hard) == 8'd0) ? 8'd1
                                                                             : (cfg_soft ? cfg_iter_soft : cfg_iter_hard);
         ld_busy      <= 1'b1;
