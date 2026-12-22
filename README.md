@@ -90,14 +90,16 @@ of Zhang et al. (arXiv 2110.07906, §III-A), applied to a plain QC-LDPC layered
 decoder:
 
 * **Nh lanes, G = z/Nh groups.** Each block row (layer) is processed as G
-  row-groups. Group *g* holds rows `g + t·G` (lane t = 0..Nh-1). These rows
+  row-groups. Group *g* holds rows $`g + tG`$ (lane $`t = 0, \dots, N_h-1`$). These rows
   never share a column, so groups run conflict-free and in any order. Results
   are **bit-identical for every Nh** (the tests check this), so Nh is a pure
   area/throughput knob.
-* **APP memory:** Nh banks × (nb·G) words. Bit `j` of block column `c` is
-  stored in bank `j / G`, address `c·G + j % G`. For circulant (c, s), group g:
-  `u = (g+s) mod z`, `rot = u / G`, `addr = c·G + u % G`. Every lane reads the
-  **same address**, and lane t takes bank `(rot+t) mod Nh`. So the circulant
+* **APP memory:** Nh banks × (nb·G) words. Bit j of block column c is
+  stored in bank $`\lfloor j/G \rfloor`$, address $`cG + (j \bmod G)`$. For
+  circulant (c, s), group g:
+  $`u = (g + s) \bmod z, \qquad \mathit{rot} = \lfloor u/G \rfloor, \qquad \mathit{addr} = cG + (u \bmod G)`$.
+  Every lane reads the **same address**, and lane t takes bank
+  $`(\mathit{rot} + t) \bmod N_h`$. So the circulant
   shifter is only **Nh** wide, not z wide. With z and Nh powers of two, this is
   just bit slicing.
 * **Check-node unit:** edge-serial (one edge per clock per lane) running
@@ -129,7 +131,7 @@ register-rotation of the whole APP vector, which would not scale to a
 146,816-bit codeword.
 
 **Bit-exact contract for the RTL:** the channel LLR is `llr_lut[pattern]`
-with no further scaling. Saturation is symmetric `±(2^(b-1)-1)`, magnitudes
+with no further scaling. Saturation is symmetric, $`\pm(2^{b-1}-1)`$, magnitudes
 clip to c2v width before the min compare (strict `<`, so the first minimum
 wins), and LLR > 0 means bit 0. Layer order is the code's layer order. Edge
 order and group order within a layer don't change any output: min1/min2 don't
@@ -238,9 +240,9 @@ the decoder is to them.
 ## Throughput target: 400 Mbit/s (USB 2)
 
 400 Mbit/s of user data is 50 MB/s, or one 16 KiB page every 327.7 µs. One
-iteration takes 2,183·G cycles if layers fully overlap, which the optimised
+iteration takes $`2{,}183\,G`$ cycles if layers fully overlap, which the optimised
 schedule achieves (see below). If the pipeline drains after every layer, it
-takes 2,183·G + 2,183 + 57·7 cycles (pipeline latency 8, 1-cycle write-to-read).
+takes $`2{,}183\,G + 2{,}183 + 57 \cdot 7`$ cycles (pipeline latency 8, 1-cycle write-to-read).
 The table gives the largest **average** iterations per page that still sustain
 400 Mbit/s (overlapped / drained):
 
@@ -357,7 +359,9 @@ for directly (`include/qcldpc/floor.hpp`):
 * `qcldpc chains` importance-samples the trapping set the search found:
   runs of consecutive **dual-diagonal parity bits**. It plants a length-k
   chain plus BSC background noise at p, then estimates
-  FER ≈ Σₖ (mb − k)·z·pᵏ·(1 − p)²·P(fail | k).
+  ```math
+  \mathrm{FER} \approx \sum_k (\mathit{mb} - k)\, z\, p^k (1-p)^2\, P(\text{fail} \mid k)
+  ```
 
 **Finding: dual-diagonal parity chains are absorbing sets.** Parity columns
 kb+1 … kb+mb−1 have weight 2 and shift 0. k consecutive wrong ones at one offset
@@ -400,7 +404,7 @@ codes is rescued exactly. Vectors record the flips (`post.mem`).
 each decoded on its own): no cluster of up to 6 bits fails. Failures start at
 a = 7: 1 failure at a = 7, 3 at a = 8. These are an info bit plus
 parity-chain pieces, which the fix deliberately leaves alone. Their
-contribution is about p⁷ × (count), roughly 1e-12 at RBER 0.007.
+contribution is about $`p^7`$ × (count), roughly 1e-12 at RBER 0.007.
 
 **Deep Monte-Carlo (Windows campaign, 1,000,000 frames at RBER 0.007, max 20
 iterations, no chain fix):** 21 frames had data errors (FER 2.1e-5) and none
@@ -461,7 +465,7 @@ failures remained in 360 k planted frames, an estimate ≤ 5e-12.
 `tsearch` with 8 trials per column again found nothing below a = 7: 7 failures
 at a = 7 and 11 at a = 8. Almost all were the same structure: **info column
 455, which has shift 42 in both layers 8 and 13.** Its bit at offset j touches
-rows (8, j−42) and (13, j−42), the ends of a 5-bit parity chain, so bit plus
+rows $`(8,\ j-42)`$ and $`(13,\ j-42)`$, the ends of a 5-bit parity chain, so bit plus
 chain is a (6, 2) trapping set. 11 info columns repeat a shift; 455 has the
 shortest chain. Importance sampling of 455 at RBER 0.006 (k of its 6 bits
 wrong plus noise): 0/1,500 failures for k ≤ 4, 3/1,500 for k = 5, 86/1,500 for
@@ -473,7 +477,7 @@ forbid repeated shifts within a column at no cost.
 its rate and degrees are unchanged. On it, `tsearch` (1 trial per column,
 clusters of up to 10 bits) finds no failing cluster below a = 8. The smallest
 failures left are column-kb parity structures of 8 or more bits, around
-p⁸ ≈ 1e-18 per pattern. Unless noted, the measurements in this section were
+$`p^8 \approx 10^{-18}`$ per pattern. Unless noted, the measurements in this section were
 made on the previous code (commit c078fa0, at the widths stated), which is
 statistically equivalent; the code file is in git history.
 

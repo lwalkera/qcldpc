@@ -70,7 +70,7 @@ flowchart LR
 
 **Parity-check matrix.** H is an mb × nb array of z × z blocks. Each block is
 zero or a circulant permutation with shift s:
-`H[r·z + i][c·z + (i + s) mod z] = 1`. Codeword bit p = c·z + j (block column
+$`H[rz + i,\ cz + (i + s) \bmod z] = 1`$. Codeword bit $`p = cz + j`$ (block column
 c, offset j). LLR > 0 means bit 0.
 
 **Parity part.** Column kb has weight 3: rows 0, x_row and mb−1, with shifts
@@ -88,7 +88,7 @@ are the decoder's main error-floor mechanism (section 6).
 * **No repeated shifts** (`distinct_shifts`): a shift already used in the
   same column costs as much as a 4-cycle. Equal shifts in layers a and b would
   let the column's bit and the parity chain between rows a and b form a
-  (1 + |a−b|, 2) trapping set (section 6.4).
+  $`(1 + \lvert a-b \rvert,\ 2)`$ trapping set (section 6.4).
 
 **Distance.** An exhaustive check (517 × 517 × 256 combinations) found no
 codeword made of one or two info bits plus parity-chain segments. These are
@@ -108,14 +108,14 @@ pipeline drain. See the trade-offs in section 9.
 
 ### 3.1 Algorithm (model: `src/encoder.cpp`)
 
-With info blocks u_c and rot(v, s)[i] = v[(i + s) mod z]:
+With info blocks $`u_c`$ and $`\mathrm{rot}(v, s)[i] = v[(i + s) \bmod z]`$:
 
-1. **Info syndrome per block row:** λ_r = ⊕ over info circulants (c, s) in
-   row r of rot(u_c, s).
-2. **Gap column:** p0 = rot(⊕_r λ_r, −s_mid). The weight-2 columns cancel in
-   the sum over all rows.
-3. **Accumulate the staircase:** p_1 = λ_0 ⊕ rot(p0, s_end), then
-   p_{r+1} = λ_r ⊕ p_r ⊕ [r = x_row]·rot(p0, s_mid) for r = 1 … mb−2.
+1. **Info syndrome per block row,** over the info circulants (c, s) of row r:
+   $`\lambda_r = \bigoplus_{(c,s)} \mathrm{rot}(u_c, s)`$
+2. **Gap column.** The weight-2 columns cancel in the sum over all rows:
+   $`p_0 = \mathrm{rot}\Big(\bigoplus_r \lambda_r,\ -s_\text{mid}\Big)`$
+3. **Accumulate the staircase,** for $`r = 1, \dots, \mathit{mb}-2`$:
+   $`p_1 = \lambda_0 \oplus \mathrm{rot}(p_0, s_\text{end}), \qquad p_{r+1} = \lambda_r \oplus p_r \oplus [r = x_\text{row}]\, \mathrm{rot}(p_0, s_\text{mid})`$
 
 This is the Richardson–Urbanke structure with a gap of one block, so there is
 no dense matrix anywhere.
@@ -229,10 +229,12 @@ flowchart TB
 
 ### 4.2 Memory organisation
 
-* **APP (one wide RAM).** Bit j of block column c lives in bank ⌊j/G⌋ at
-  address c·G + (j mod G). For circulant (c, s), group g:
-  u = (g + s) mod z, address = c·G + (u mod G), rotation = ⌊u/G⌋. **Every lane
-  reads the same address,** and lane t takes bank (rot + t) mod Nh. So the 64
+* **APP (one wide RAM).** Bit j of block column c lives in bank
+  $`\lfloor j/G \rfloor`$ at address $`cG + (j \bmod G)`$. For circulant (c, s),
+  group g:
+  $`u = (g + s) \bmod z, \qquad \mathit{addr} = cG + (u \bmod G), \qquad \mathit{rot} = \lfloor u/G \rfloor`$.
+  **Every lane reads the same address,** and lane t takes bank
+  $`(\mathit{rot} + t) \bmod N_h`$. So the 64
   "banks" are one 2,296 × 576 b simple dual-port RAM followed by a 64-way,
   9-bit rotator, not 64 separate RAMs. Because z and Nh are powers of two,
   address and rotation are plain bit slices. The same arrangement serves both
@@ -257,8 +259,13 @@ flowchart TB
 | C2V | 7 | ±63 | check messages, stored as 6-bit magnitudes + signs |
 
 **Phase 1, read (one edge per clock):**
-`R_old = (e == idx ? min2 : min1) · (sign_prod ⊕ sign_e ? −1 : +1)`, then
-`Q = sat(L − R_old)`, `|Q| clipped to 63`. The min tracking uses a strict `<`,
+```math
+R_\text{old} = (-1)^{\,s_\text{prod} \oplus s_e} \cdot
+\begin{cases} \mathit{min2} & e = \mathit{idx} \\ \mathit{min1} & \text{otherwise} \end{cases},
+\qquad Q = \operatorname{sat}(L - R_\text{old})
+```
+with $`s_\text{prod}`$ the stored sign product and $`s_e`$ the edge's stored sign
+(1 = negative); $`\lvert Q \rvert`$ is clipped to 63. The min tracking uses a strict `<`,
 so the first minimum wins:
 `min2 = |Q| < min1 ? min1 : min(min2, |Q|)`, `min1 = min(min1, |Q|)`,
 `idx = |Q| < min1 ? e : idx`. The lane also accumulates the sign product and
@@ -273,7 +280,7 @@ are stored after normalisation.
 (A vs the read-time sign) and the row parity of the written signs, both for
 early termination.
 
-All saturation is symmetric, ±(2^(b−1) − 1).
+All saturation is symmetric, $`\pm(2^{b-1} - 1)`$ for a b-bit value.
 
 ### 4.4 Schedule and pipeline
 
@@ -605,7 +612,11 @@ planted plus BSC noise, 20,000 frames per k and RBER, `qcldpc chains`):
 | P(fail \| k), plain, RBER 0.6% | 5e-5 | 2.6e-2 | 1 | 1 | 1 | 1 |
 | P(fail \| k), chain fix, RBER 0.6% | < 1.5e-4 | < 1.5e-4 | 5e-5 | < 1.5e-4 | 1e-4 | < 1.5e-4 |
 
-FER ≈ Σₖ (mb − k)·z·pᵏ·(1 − p)²·P(fail | k). That gives a **floor of 1.1e-7,
+```math
+\mathrm{FER} \approx \sum_k (\mathit{mb} - k)\, z\, p^k (1-p)^2\, P(\text{fail} \mid k)
+```
+
+That gives a **floor of 1.1e-7,
 3.1e-7 and 7.1e-7 at RBER 0.4%, 0.5% and 0.6% without the fix**, dominated by
 k = 4 and 5 (yellow series in 6.1). With the fix the estimate is 5e-12 or
 less. These failures are always detected, so the floor would have cost
@@ -638,7 +649,7 @@ checks b. It decodes each (a, b) cluster as the only errors:
   a = 8–9, the failures are clusters around the weight-3 column kb, plus a
   few with one info bit and 8 parity bits that leave that single info bit
   wrong with all 4 checks unsatisfied. Each needs 8 or more specific errors,
-  about p⁸ ≈ 1e-18 per pattern.
+  about $`p^8 \approx 10^{-18}`$ per pattern.
 * **Previous code at 8 trials:** 7 failures at a = 7 and 11 at a = 8, none
   below. This agrees with the run above.
 
