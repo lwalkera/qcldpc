@@ -122,10 +122,11 @@ decoder:
   flags, a column-to-layers ROM and a little read-sequencer control. There is
   no syndrome memory.
 
-What Hasani et al. (EURASIP JWCN 2021) were after (fewer CN units, single-weight
-columns per processing step, no full-matrix wiring) comes from this
-organisation without their register-rotation of the whole APP vector, which
-would not scale to 148 k bits.
+What Hasani et al. ([EURASIP JWCN 2021](https://doi.org/10.1186/s13638-021-02056-5))
+were after (fewer CN units, single-weight columns per processing step, no
+full-matrix wiring) comes from this organisation without their
+register-rotation of the whole APP vector, which would not scale to a
+146,816-bit codeword.
 
 **Bit-exact contract for the RTL:** the channel LLR is `llr_lut[pattern]`
 with no further scaling. Saturation is symmetric `±(2^(b-1)-1)`, magnitudes

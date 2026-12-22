@@ -175,6 +175,15 @@ holds rows g + t·G for lanes t = 0 … 63. Rows of one group never share a
 column, so groups are conflict-free and **results are bit-identical for every
 Nh**.
 
+The same organisation gives what Hasani et al. were after with their modified
+shuffling: fewer check-node units, single-weight columns in each processing
+step and no full-matrix wiring. It does so without their register rotation of
+the whole APP vector, which would not scale to a 146,816-bit codeword.
+(A. Hasani, L. Lopacinski and R. Kraemer, "Reduced-complexity decoding
+implementation of QC-LDPC codes with modified shuffling", *EURASIP Journal on
+Wireless Communications and Networking*, 2021, article 183,
+[doi:10.1186/s13638-021-02056-5](https://doi.org/10.1186/s13638-021-02056-5).)
+
 ### 4.1 Block diagram
 
 ```mermaid
